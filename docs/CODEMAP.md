@@ -1,6 +1,6 @@
 # Code Map — `onepace-debrid`
 
-> **Status:** Covers implemented packages through **Slice 3.1 (debrid layer complete)**. Unbuilt slices are listed separately under [Planned Packages](#planned-packages-not-yet-implemented).
+> **Status:** Covers implemented packages through **Slice 3.2 (Phase 3 complete)**. Unbuilt slices are listed separately under [Planned Packages](#planned-packages-not-yet-implemented).
 
 ## Repository Root
 
@@ -40,6 +40,16 @@
 | File | Responsibility & Key Symbols |
 |---|---|
 | [`internal/catalog/types.go`](../internal/catalog/types.go) | Shared JSON contracts for scraper and server: `Index`, `EpisodeEntry`, `StreamVariant`, `SubtitleRef`, `CatalogResponse`, `CatalogItem`, `MetaResponse`, `Meta`, `Video`. |
+| [`internal/catalog/store.go`](../internal/catalog/store.go) | `Store` backed by `atomic.Pointer[snapshot]`, `NewStore`, `Load(dataDir)` (reads `catalog/series/seriesCatalog.json`, `meta/series/onepace.json`, `data/index.json`; validates non-empty `Episodes`; preserves previous snapshot on failed reload), lock-free nil-safe reads (`Catalog`, `Meta`, `Episode`, `Variant`, `Stats`, `Loaded`), sentinels `ErrNotLoaded`, `ErrEmptyIndex`. |
+| [`internal/catalog/store_test.go`](../internal/catalog/store_test.go) | Unit tests covering loading, atomic swap/failed-reload preservation, concurrent reads/reloads, search filtering, and variant fallback. |
+
+### `internal/assets`
+
+| File | Responsibility & Key Symbols |
+|---|---|
+| [`internal/assets/assets.go`](../internal/assets/assets.go) | Embeds `caching.mp4` via `//go:embed caching.mp4` as `CachingMP4 []byte`. |
+| [`internal/assets/caching.mp4`](../internal/assets/caching.mp4) | Status video (`19,910` bytes, 6s 1280×720 H.264 + silent AAC, faststart `moov` before `mdat`, Grand Line `#0B1320`/`#C81E1E`/`#EAB308`/`#F2E6C9` card). |
+| [`internal/assets/assets_test.go`](../internal/assets/assets_test.go) | Validates embedded MP4 payload. |
 
 ### `internal/security`
 
@@ -95,7 +105,7 @@
 
 | Slice | Path | Planned Role |
 |---|---|---|
-| 3.2 | `internal/catalog/store.go`, `internal/assets/` | Lock-free `atomic.Pointer` snapshot store and embedded `caching.mp4` status clip. |
 | 4.1 | `internal/middleware/`, `internal/addon/`, `cmd/onepace/api.go` | `chi` HTTP server, CORS, redacted request logger, rate limiter, Stremio/Nuvio endpoints, lazy `/play`, `SIGHUP` + `/admin/reload`. |
 | 4.2 | `internal/configure/` | One Piece `templ` + vendored `htmx` configure UI and embedded CSS/JS assets. |
 | 5.1 | `Dockerfile`, `docker-compose.yaml`, `.github/workflows/` | Multi-stage static image, compose setup, CI checks, and hourly scrape workflow. |
+| 5.2 | E2E tests, `docs/QA-CHECKLIST.md` | End-to-end acceptance suite and manual Stremio/Nuvio QA docs. |

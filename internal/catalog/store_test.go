@@ -1,0 +1,345 @@
+package catalog
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+func writeFixtureFile(t *testing.T, path string, payload any) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func writeValidFixture(t *testing.T, dir string) {
+	t.Helper()
+	writeFixtureFile(t, filepath.Join(dir, "catalog", "series", "seriesCatalog.json"), CatalogResponse{
+		Metas: []CatalogItem{
+			{Type: "series", ID: "onepace", Name: "One Pace", Genres: []string{"Action", "Adventure"}},
+			{Type: "series", ID: "other-id", Name: "Special Cut", Genres: []string{"Comedy"}},
+		},
+	})
+	writeFixtureFile(t, filepath.Join(dir, "meta", "series", "onepace.json"), MetaResponse{
+		Meta: Meta{
+			ID:   "onepace",
+			Type: "series",
+			Name: "One Pace",
+			Videos: []Video{
+				{Season: 1, Episode: 1, ID: "onepace:1:1", Title: "Romance Dawn 01"},
+				{Season: 1, Episode: 2, ID: "onepace:1:2", Title: "Romance Dawn 02"},
+			},
+		},
+	})
+	writeFixtureFile(t, filepath.Join(dir, "data", "index.json"), Index{
+		SchemaVersion: 1,
+		GeneratedAt:   "2026-01-01T00:00:00Z",
+		Episodes: map[string]EpisodeEntry{
+			"onepace:1:1": {
+				ID:      "onepace:1:1",
+				Season:  1,
+				Episode: 1,
+				Arc:     "Romance Dawn",
+				Title:   "Romance Dawn 01",
+				Variants: []StreamVariant{
+					{Variant: "extended", InfoHash: "ext1", Resolution: "1080p"},
+					{Variant: "regular", InfoHash: "reg1", Resolution: "1080p"},
+				},
+			},
+			"onepace:1:2": {
+				ID:      "onepace:1:2",
+				Season:  1,
+				Episode: 2,
+				Arc:     "Romance Dawn",
+				Title:   "Romance Dawn 02",
+				Variants: []StreamVariant{
+					{Variant: "extended", InfoHash: "ext2", Resolution: "1080p"},
+				},
+			},
+			"onepace:1:3": {
+				ID:      "onepace:1:3",
+				Season:  1,
+				Episode: 3,
+				Arc:     "Romance Dawn",
+				Title:   "No Variants",
+			},
+		},
+	})
+}
+
+func TestStoreBeforeLoad(t *testing.T) {
+	s := NewStore()
+
+	if s.Loaded() {
+		t.Fatal("Loaded() = true before Load")
+	}
+	if count, loadedAt := s.Stats(); count != 0 || !loadedAt.IsZero() {
+		t.Fatalf("Stats() = (%d, %v), want (0, zero)", count, loadedAt)
+	}
+	if cat := s.Catalog(""); cat.Metas == nil || len(cat.Metas) != 0 {
+		t.Fatalf("Catalog(\"\") = %#v, want non-nil empty slice", cat.Metas)
+	}
+	if cat := s.Catalog("pace"); cat.Metas == nil || len(cat.Metas) != 0 {
+		t.Fatalf("Catalog(\"pace\") = %#v, want non-nil empty slice", cat.Metas)
+	}
+	if meta := s.Meta(); meta.Meta.ID != "" || len(meta.Meta.Videos) != 0 {
+		t.Fatalf("Meta() = %#v, want zero value", meta)
+	}
+	if _, ok := s.Episode("onepace:1:1"); ok {
+		t.Fatal("Episode() ok = true before Load")
+	}
+	if _, ok := s.Variant("onepace:1:1", ""); ok {
+		t.Fatal("Variant() ok = true before Load")
+	}
+}
+
+func TestStoreLoadAndReads(t *testing.T) {
+	dir := t.TempDir()
+	writeValidFixture(t, dir)
+
+	s := NewStore()
+	before := time.Now().UTC()
+	if err := s.Load(dir); err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	if !s.Loaded() {
+		t.Fatal("Loaded() = false after Load")
+	}
+	count, loadedAt := s.Stats()
+	if count != 3 {
+		t.Fatalf("Stats() episodes = %d, want 3", count)
+	}
+	if loadedAt.IsZero() || loadedAt.Before(before) {
+		t.Fatalf("Stats() loadedAt = %v, want >= %v", loadedAt, before)
+	}
+
+	// Catalog returns a fresh slice copy when search is empty.
+	all := s.Catalog("")
+	if len(all.Metas) != 2 {
+		t.Fatalf("Catalog(\"\") len = %d, want 2", len(all.Metas))
+	}
+	all.Metas[0].Name = "mutated"
+	if got := s.Catalog("").Metas[0].Name; got != "One Pace" {
+		t.Fatalf("Catalog(\"\") mutated stored name to %q", got)
+	}
+
+	// Catalog search matching.
+	searchTests := []struct {
+		name   string
+		query  string
+		wantID []string
+	}{
+		{name: "name case-insensitive", query: "pace", wantID: []string{"onepace"}},
+		{name: "id match", query: "OTHER-ID", wantID: []string{"other-id"}},
+		{name: "genre match", query: "comedy", wantID: []string{"other-id"}},
+		{name: "no match", query: "no-match", wantID: []string{}},
+	}
+	for _, tc := range searchTests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := s.Catalog(tc.query)
+			if got.Metas == nil {
+				t.Fatal("Metas slice is nil, want non-nil")
+			}
+			if len(got.Metas) != len(tc.wantID) {
+				t.Fatalf("got %d items (%#v), want %d", len(got.Metas), got.Metas, len(tc.wantID))
+			}
+			for i, want := range tc.wantID {
+				if got.Metas[i].ID != want {
+					t.Fatalf("got[%d].ID = %q, want %q", i, got.Metas[i].ID, want)
+				}
+			}
+		})
+	}
+
+	// Meta.
+	meta := s.Meta()
+	if meta.Meta.ID != "onepace" || len(meta.Meta.Videos) != 2 {
+		t.Fatalf("Meta() = %#v, want id=onepace with 2 videos", meta)
+	}
+
+	// Episode hit and miss.
+	ep, ok := s.Episode("onepace:1:1")
+	if !ok || ep.Title != "Romance Dawn 01" {
+		t.Fatalf("Episode(hit) = (%#v, %v)", ep, ok)
+	}
+	if _, ok := s.Episode("missing:1:1"); ok {
+		t.Fatal("Episode(miss) ok = true, want false")
+	}
+
+	// Variant lookups.
+	variantTests := []struct {
+		name     string
+		epID     string
+		variant  string
+		wantHash string
+		wantOK   bool
+	}{
+		{name: "explicit regular", epID: "onepace:1:1", variant: "regular", wantHash: "reg1", wantOK: true},
+		{name: "explicit extended", epID: "onepace:1:1", variant: "extended", wantHash: "ext1", wantOK: true},
+		{name: "case insensitive", epID: "onepace:1:1", variant: "EXTENDED", wantHash: "ext1", wantOK: true},
+		{name: "empty defaults to regular", epID: "onepace:1:1", variant: "", wantHash: "reg1", wantOK: true},
+		{name: "empty falls back to first", epID: "onepace:1:2", variant: "", wantHash: "ext2", wantOK: true},
+		{name: "missing non-empty variant", epID: "onepace:1:2", variant: "regular", wantOK: false},
+		{name: "episode with no variants", epID: "onepace:1:3", variant: "", wantOK: false},
+		{name: "missing episode", epID: "missing:1:1", variant: "regular", wantOK: false},
+	}
+	for _, tc := range variantTests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := s.Variant(tc.epID, tc.variant)
+			if ok != tc.wantOK {
+				t.Fatalf("Variant(%q, %q) ok = %v, want %v", tc.epID, tc.variant, ok, tc.wantOK)
+			}
+			if got.InfoHash != tc.wantHash {
+				t.Fatalf("Variant(%q, %q) InfoHash = %q, want %q", tc.epID, tc.variant, got.InfoHash, tc.wantHash)
+			}
+		})
+	}
+}
+
+func TestStoreFailedReloadPreservesPreviousSnapshot(t *testing.T) {
+	goodDir := t.TempDir()
+	writeValidFixture(t, goodDir)
+
+	s := NewStore()
+	if err := s.Load(goodDir); err != nil {
+		t.Fatalf("initial Load() error = %v", err)
+	}
+	origCount, origLoadedAt := s.Stats()
+
+	cases := []struct {
+		name      string
+		setup     func(t *testing.T, dir string)
+		wantErrIs error
+	}{
+		{
+			name: "missing catalog",
+			setup: func(t *testing.T, dir string) {
+				writeValidFixture(t, dir)
+				if err := os.Remove(filepath.Join(dir, "catalog", "series", "seriesCatalog.json")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "missing meta",
+			setup: func(t *testing.T, dir string) {
+				writeValidFixture(t, dir)
+				if err := os.Remove(filepath.Join(dir, "meta", "series", "onepace.json")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "missing index",
+			setup: func(t *testing.T, dir string) {
+				writeValidFixture(t, dir)
+				if err := os.Remove(filepath.Join(dir, "data", "index.json")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "malformed json",
+			setup: func(t *testing.T, dir string) {
+				writeValidFixture(t, dir)
+				if err := os.WriteFile(filepath.Join(dir, "data", "index.json"), []byte("{bad"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "empty episodes",
+			setup: func(t *testing.T, dir string) {
+				writeValidFixture(t, dir)
+				writeFixtureFile(t, filepath.Join(dir, "data", "index.json"), Index{
+					SchemaVersion: 1,
+					Episodes:      map[string]EpisodeEntry{},
+				})
+			},
+			wantErrIs: ErrEmptyIndex,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			badDir := t.TempDir()
+			tc.setup(t, badDir)
+
+			err := s.Load(badDir)
+			if err == nil {
+				t.Fatal("Load() error = nil, want error")
+			}
+			if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+				t.Fatalf("Load() error = %v, want errors.Is(%v)", err, tc.wantErrIs)
+			}
+
+			gotCount, gotLoadedAt := s.Stats()
+			if gotCount != origCount || !gotLoadedAt.Equal(origLoadedAt) {
+				t.Fatalf("Stats() changed after failed reload: got (%d, %v), want (%d, %v)", gotCount, gotLoadedAt, origCount, origLoadedAt)
+			}
+			if ep, ok := s.Episode("onepace:1:1"); !ok || ep.Title != "Romance Dawn 01" {
+				t.Fatalf("previous Episode lost after failed reload: (%#v, %v)", ep, ok)
+			}
+			if len(s.Catalog("").Metas) != 2 {
+				t.Fatalf("previous Catalog lost after failed reload: %#v", s.Catalog(""))
+			}
+			if s.Meta().Meta.ID != "onepace" {
+				t.Fatalf("previous Meta lost after failed reload: %#v", s.Meta())
+			}
+		})
+	}
+}
+
+func TestStoreConcurrentReadsAndReloads(t *testing.T) {
+	dir := t.TempDir()
+	writeValidFixture(t, dir)
+
+	s := NewStore()
+	if err := s.Load(dir); err != nil {
+		t.Fatalf("initial Load() error = %v", err)
+	}
+
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					_ = s.Loaded()
+					_, _ = s.Stats()
+					_ = s.Catalog("pace")
+					_ = s.Meta()
+					_, _ = s.Episode("onepace:1:1")
+					_, _ = s.Variant("onepace:1:1", "")
+				}
+			}
+		}()
+	}
+
+	for range 20 {
+		if err := s.Load(dir); err != nil {
+			t.Errorf("concurrent Load() error = %v", err)
+		}
+	}
+	close(done)
+	wg.Wait()
+}
