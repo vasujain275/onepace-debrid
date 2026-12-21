@@ -15,6 +15,7 @@ import (
 	chimw "github.com/go-chi/chi/v5/middleware"
 	"github.com/vasujain275/onepace-debrid/internal/addon"
 	"github.com/vasujain275/onepace-debrid/internal/catalog"
+	"github.com/vasujain275/onepace-debrid/internal/configure"
 	"github.com/vasujain275/onepace-debrid/internal/debrid"
 	"github.com/vasujain275/onepace-debrid/internal/debrid/torbox"
 	"github.com/vasujain275/onepace-debrid/internal/env"
@@ -24,29 +25,32 @@ import (
 )
 
 const (
-	defaultPort             = 8080
-	defaultCachedTTL        = 5 * time.Minute
-	defaultUncachedTTL      = time.Minute
-	defaultPlayRateLimitRPM = 30
-	defaultCacheMaxEntries  = 4096
-	serverReadHeaderTimeout = 10 * time.Second
-	serverWriteTimeout      = 30 * time.Second
-	serverIdleTimeout       = 120 * time.Second
-	serverShutdownTimeout   = 30 * time.Second
+	defaultPort                  = 8080
+	defaultCachedTTL             = 5 * time.Minute
+	defaultUncachedTTL           = time.Minute
+	defaultConfigureRateLimitRPM = 20
+	defaultPlayRateLimitRPM      = 60
+	defaultCacheMaxEntries       = 4096
+	serverReadHeaderTimeout      = 10 * time.Second
+	serverWriteTimeout           = 30 * time.Second
+	serverIdleTimeout            = 120 * time.Second
+	serverShutdownTimeout        = 30 * time.Second
 )
 
 // Application holds the wired runtime dependencies for `onepace serve`.
 type Application struct {
-	Addr        string
-	DataDir     string
-	Logger      *slog.Logger
-	Store       *catalog.Store
-	Codec       *security.ConfigCodec
-	TorBox      *torbox.Client
-	Cache       *debrid.Cache
-	PlayLimiter *middleware.RateLimiter
-	Handler     *addon.Handler
-	Router      chi.Router
+	Addr             string
+	DataDir          string
+	Logger           *slog.Logger
+	Store            *catalog.Store
+	Codec            *security.ConfigCodec
+	TorBox           *torbox.Client
+	Cache            *debrid.Cache
+	ConfigureLimiter *middleware.RateLimiter
+	PlayLimiter      *middleware.RateLimiter
+	ConfigureHandler *configure.Handler
+	Handler          *addon.Handler
+	Router           chi.Router
 }
 
 // NewApplication reads environment configuration and wires the addon HTTP server.
@@ -61,12 +65,13 @@ func NewApplication(version string) (*Application, error) {
 	addr := fmt.Sprintf("%s:%d", host, port)
 
 	publicURL := env.GetString("PUBLIC_URL", "")
-	trustProxy := env.GetBool("TRUST_PROXY", false)
+	trustProxy := env.GetBool("TRUST_PROXY", true)
 	addonPassword := env.GetString("ADDON_PASSWORD", "")
 	adminReloadToken := env.GetString("ADMIN_RELOAD_TOKEN", "")
 	torboxBase := env.GetString("TORBOX_API_BASE", torbox.DefaultBaseURL)
 	cachedTTL := env.GetDuration("TORBOX_CACHE_TTL_CACHED", defaultCachedTTL)
 	uncachedTTL := env.GetDuration("TORBOX_CACHE_TTL_UNCACHED", defaultUncachedTTL)
+	configureRPM := env.GetInt("RATE_LIMIT_CONFIGURE_RPM", defaultConfigureRateLimitRPM)
 	playRPM := env.GetInt("RATE_LIMIT_PLAY_RPM", defaultPlayRateLimitRPM)
 
 	secret, err := security.ParseSecret(env.GetString("CONFIG_SECRET", ""))
@@ -91,7 +96,21 @@ func NewApplication(version string) (*Application, error) {
 
 	tbClient := torbox.NewClient(torboxBase)
 	cache := debrid.NewCache(cachedTTL, uncachedTTL, defaultCacheMaxEntries)
+	configureLimiter := middleware.NewRateLimiter(configureRPM, trustProxy)
 	playLimiter := middleware.NewRateLimiter(playRPM, trustProxy)
+
+	cfgSvc := &configure.Service{
+		Debrid:  tbClient,
+		Codec:   codec,
+		Version: version,
+	}
+
+	configureHandler := &configure.Handler{
+		Service:    cfgSvc,
+		PublicURL:  publicURL,
+		TrustProxy: trustProxy,
+		Limiter:    configureLimiter,
+	}
 
 	svc := &addon.Service{
 		Store:   store,
@@ -115,24 +134,30 @@ func NewApplication(version string) (*Application, error) {
 	router.Use(chimw.Recoverer)
 	router.Use(middleware.CORS)
 	router.Use(middleware.RequestLogger(logger))
+	configureHandler.Mount(router)
 	handler.Mount(router)
 
 	return &Application{
-		Addr:        addr,
-		DataDir:     dataDir,
-		Logger:      logger,
-		Store:       store,
-		Codec:       codec,
-		TorBox:      tbClient,
-		Cache:       cache,
-		PlayLimiter: playLimiter,
-		Handler:     handler,
-		Router:      router,
+		Addr:             addr,
+		DataDir:          dataDir,
+		Logger:           logger,
+		Store:            store,
+		Codec:            codec,
+		TorBox:           tbClient,
+		Cache:            cache,
+		ConfigureLimiter: configureLimiter,
+		PlayLimiter:      playLimiter,
+		ConfigureHandler: configureHandler,
+		Handler:          handler,
+		Router:           router,
 	}, nil
 }
 
 // Run starts the HTTP server and handles SIGHUP catalog reloads and graceful shutdown.
 func (a *Application) Run(ctx context.Context) error {
+	if a.ConfigureLimiter != nil {
+		defer a.ConfigureLimiter.Stop()
+	}
 	if a.PlayLimiter != nil {
 		defer a.PlayLimiter.Stop()
 	}

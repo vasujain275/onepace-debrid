@@ -1,7 +1,11 @@
 version: '3'
 
 tasks:
-  # templ task deferred until Slice 4.2 when templ CLI and templates are added.
+  templ:
+    desc: Generate templ Go code
+    cmds:
+      - templ generate ./internal/configure/templates
+
   build:
     desc: Build the onepace binary
     cmds:

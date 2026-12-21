@@ -1,12 +1,12 @@
 # Code Map — `onepace-debrid`
 
-> **Status:** Covers implemented packages through **Slice 4.1**. Unbuilt slices are listed separately under [Planned Packages](#planned-packages-not-yet-implemented).
+> **Status:** Covers implemented packages through **Slice 4.2** and the live-upstream scraper fix. Unbuilt slices are listed separately under [Planned Packages](#planned-packages-not-yet-implemented).
 
 ## Repository Root
 
 | File / Directory | Purpose |
 |---|---|
-| `go.mod`, `go.sum` | Module `github.com/vasujain275/onepace-debrid` (Go 1.25, `godotenv` direct; `chi/v5` imported directly by `cmd/onepace/api.go` and `internal/addon/handler.go`, currently marked `// indirect` in `go.mod`). |
+| `go.mod`, `go.sum` | Module `github.com/vasujain275/onepace-debrid` (Go `1.26.0`; `godotenv` `v1.5.1`, `github.com/a-h/templ` `v0.3.1118`, and `github.com/go-chi/chi/v5` `v5.5.0` direct). |
 | `Taskfile.yaml`, `.air.toml`, `.env.example`, `.gitignore` | Local task runner, live-reload config, env template, and ignore rules (`bin/`, `cache/`, `.env`, `scripts/subtitles/`). |
 | `config/arcs.json` | Seeded ordered arc-title → episode-ID-prefix map (37 arcs; JSON key order defines `season` numbers). |
 | `config/kai.json` | Seeded One Piece Kai batch dataset (83 entries; placeholder `"Natural Born King"` at index `66` preserves `fileIdx`). |
@@ -19,7 +19,7 @@
 | File | Responsibility & Key Symbols |
 |---|---|
 | [`cmd/onepace/main.go`](../cmd/onepace/main.go) | Loads optional `.env`; implements `version`, `serve` (calls `NewApplication` + `app.Run` with `SIGINT`/`SIGTERM`), and `scrape` (`GOOGLE_API_KEY`, `DATA_DIR`, `SUBTITLES_DIR`, `RSS_URL`, `RSS_ENABLED`, `LOG_LEVEL`, `LOG_FORMAT`, `SIGINT`/`SIGTERM`). |
-| [`cmd/onepace/api.go`](../cmd/onepace/api.go) | `Application`, `NewApplication(version)` (env config, `CONFIG_SECRET` warning, `Store.Load`, `torbox.Client`, `debrid.Cache`, `PlayLimiter`, `chi` middleware & `addon.Handler`), and `Run(ctx)` (`SIGHUP` reload, `10s`/`30s`/`120s` timeouts, `30s` graceful shutdown, `PlayLimiter.Stop()`). |
+| [`cmd/onepace/api.go`](../cmd/onepace/api.go) | `Application`, `NewApplication(version)` (env config with `TRUST_PROXY=true`, `RATE_LIMIT_PLAY_RPM=60`, `RATE_LIMIT_CONFIGURE_RPM=20`; `CONFIG_SECRET` warning, `Store.Load`, `torbox.Client`, `debrid.Cache`, `ConfigureLimiter`, `PlayLimiter`, `configureHandler` mounted before `addonHandler`), and `Run(ctx)` (`SIGHUP` reload, `10s`/`30s`/`120s` timeouts, `30s` graceful shutdown, `ConfigureLimiter.Stop()`, `PlayLimiter.Stop()`). |
 
 ### `internal/env`
 
@@ -66,13 +66,13 @@
 | File | Responsibility & Key Symbols |
 |---|---|
 | [`internal/scraper/types.go`](../internal/scraper/types.go) | Spreadsheet/URL constants and DTOs (`SheetDownload`, `SheetEpisode`, `EpisodeMetadata`, `TorrentFile`, `TorrentInfo`, `RSSItem`). |
-| [`internal/scraper/sheets.go`](../internal/scraper/sheets.go) | Google Sheets REST v4 client (`SheetsClient`, `FetchEpisodes`, `ParseReleaseDate`, secret redaction). |
+| [`internal/scraper/sheets.go`](../internal/scraper/sheets.go) | Google Sheets REST v4 client (`SheetsClient`, `FetchEpisodes`, `ParseReleaseDate`, `lookupArcMeta` w/ `arcAliases`, plain-text `CRC32` row retention, secret redaction). |
 | [`internal/scraper/nyaa.go`](../internal/scraper/nyaa.go) | Rate-limited Nyaa resolver (`NyaaClient`) and atomic bidirectional `cache/nyaa.json` persistence (`writeFileAtomic`). |
 | [`internal/scraper/torrent.go`](../internal/scraper/torrent.go) | Pure-Go bencode decoder (`ParseTorrent`), SHA-1 `infoHash`, tracker extraction, `MatchCRC32`, and atomic `TorrentFetcher`. |
-| [`internal/scraper/rss.go`](../internal/scraper/rss.go) | One Pace RSS XML parser/indexer (`ParseRSS`, `RSSIndex`, `EpisodeCutKey`, `LookupByEpisode`, `LookupExtendedCut`) and gracefully degrading `RSSClient`. |
+| [`internal/scraper/rss.go`](../internal/scraper/rss.go) | One Pace RSS XML parser/indexer (`ParseRSS`, `RSSIndex`, `EpisodeCutKey`, `LookupByEpisode`, `LookupExtendedCut`, `BatchItems`, `outdated` filtering, first-key preservation, short ` Extended` suffix, arc-batch detection) and gracefully degrading `RSSClient`. |
 | [`internal/scraper/subtitles.go`](../internal/scraper/subtitles.go) | `ffmpeg` ASS→SRT converter (`SubtitleConverter`, `FFmpegRunner`, 12 `LangCodes`), `StripASSTags`, relative `static/` paths, and `CleanStaleSubtitles`. |
-| [`internal/scraper/kai.go`](../internal/scraper/kai.go) | `KaiEpisode`, `KaiDataset`, `LoadKaiDataset`, `LoadArcPrefixes`, and legacy-parity `GetCoveredAnimeEpisodes`. |
-| [`internal/scraper/runner.go`](../internal/scraper/runner.go) | End-to-end orchestrator (`Run`, `ScrapeOptions`, `ScrapeSummary`, `parseArcOrder`, extended cuts, Kai gap-fill, atomic `data/index.json` + `meta/series/onepace.json` writes). |
+| [`internal/scraper/kai.go`](../internal/scraper/kai.go) | `KaiEpisode`, `KaiDataset`, `LoadKaiDataset`, `LoadArcPrefixes`, and legacy-parity `GetCoveredAnimeEpisodes` (with `\u00a0`/`\u202f` NBSP normalization). |
+| [`internal/scraper/runner.go`](../internal/scraper/runner.go) | End-to-end orchestrator (`Run`, `ScrapeOptions`, `ScrapeSummary`, `parseArcOrder`, `canonicalArcName`, lazy `batchIndex`, 4-step torrent resolution, extended cuts w/ alias fallback, Kai gap-fill, atomic `data/index.json` + `meta/series/onepace.json` writes). |
 | `internal/scraper/*_test.go` + `testdata/rss_sample.xml` | Unit tests for Sheets, Nyaa, torrent bencode, RSS, subtitles, Kai, and runner orchestration. |
 
 ### `internal/debrid`
@@ -110,6 +110,17 @@
 | [`internal/addon/handler.go`](../internal/addon/handler.go) | `Handler` (`Mount`, `BaseURL`): `/healthz`, `/manifest.json`, `/c/{token}/{manifest.json,catalog/...,meta/...,stream/...,play/{episodeID}}`, conditional unprefixed keyless routes (`403` when `ADDON_PASSWORD` set), `/static/*` (`max-age=86400`, traversal/dir-listing guards), `/assets/caching.mp4` (`video/mp4`, Range), `POST /admin/reload` (`404` unset, constant-time Bearer `401`/`200`). |
 | [`internal/addon/addon_test.go`](../internal/addon/addon_test.go) | Integration tests with `httptest` + fake `debrid.Provider` covering manifest, catalog search, meta, streams, lazy `/play`, auth/HMAC, rate limits, static/asset serving, reload auth, and log redaction. |
 
+### `internal/configure`
+
+| File | Responsibility & Key Symbols |
+|---|---|
+| [`internal/configure/types.go`](../internal/configure/types.go) | `StaticFS` (`//go:embed static/*`), `VerifyRequest`, `GenerateRequest`. |
+| [`internal/configure/service.go`](../internal/configure/service.go) | `Service` (`Verify`, `Generate`), `modeLabel`, `toStremioURL`, `scrubSecret`. |
+| [`internal/configure/handler.go`](../internal/configure/handler.go) | `Handler` (`Mount`, `BaseURL`): `GET /` (`302 /configure`), `GET /ui/*` (traversal-guarded embedded assets), `GET /configure`, `GET /c/{token}/configure`, `POST /api/configure/{verify,generate}` (`NoStoreNoReferrer`, `Limiter`, `16 KiB` cap). |
+| [`internal/configure/static/htmx.min.js`](../internal/configure/static/htmx.min.js), [`styles.css`](../internal/configure/static/styles.css) | Vendored HTMX v2.0.4 (50 KB) and hand-crafted One Piece Grand Line CSS (26 KB); zero external CDNs. |
+| [`internal/configure/templates/`](../internal/configure/templates/) | `layout.templ`, `configure.templ`, `partials.templ` (+ generated `*_templ.go`): 5 inline Straw Hat crew medallions (Luffy, Zoro, Nami, Sanji, Chopper), desktop margin watermarks, Thousand Sunny footer crest, Wanted-poster `InstallCard`, HTMX 4xx/5xx swap config. |
+| [`internal/configure/configure_test.go`](../internal/configure/configure_test.go) | Unit/HTTP tests for key verification, token generation, `ADDON_PASSWORD` `401`, masked edit mode, security headers, rate limiting, and `/ui/*` traversal guards. |
+
 ## Documentation (`docs/`)
 
 | File | Purpose |
@@ -117,15 +128,14 @@
 | [`docs/README.md`](./README.md) | Documentation index and current slice status. |
 | [`docs/PLAN.md`](./PLAN.md) | Master implementation plan, shared contracts, and slice completion tracker. |
 | [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md) | Architectural decisions, request lifecycle, route table, and component status. |
-| [`docs/SECURITY.md`](./SECURITY.md) | Config token wire format, `CONFIG_SECRET`, `ADDON_PASSWORD`, TorBox/cache isolation, HTTP controls, and planned configure-UI guards. |
-| [`docs/DATA-PIPELINE.md`](./DATA-PIPELINE.md) | End-to-end scraper pipeline, invariants, failure modes, and parity status. |
-| [`docs/OPERATIONS.md`](./OPERATIONS.md) | Runtime env vars (`serve` & `scrape`), startup warnings, `SIGHUP` and `POST /admin/reload`, health check, and planned Docker/CI. |
+| [`docs/SECURITY.md`](./SECURITY.md) | Config token wire format, `CONFIG_SECRET`, `ADDON_PASSWORD`, TorBox/cache isolation, addon & configure HTTP controls. |
+| [`docs/DATA-PIPELINE.md`](./DATA-PIPELINE.md) | End-to-end scraper pipeline, live-upstream fixes, invariants, failure modes, and Live Parity v3 results. |
+| [`docs/OPERATIONS.md`](./OPERATIONS.md) | Runtime env vars (`serve` & `scrape`), startup warnings, `SIGHUP` and `POST /admin/reload`, `task templ`, health check, and planned Docker/CI. |
 | [`docs/CODEMAP.md`](./CODEMAP.md) | This file. |
 
 ## Planned Packages (Not Yet Implemented)
 
 | Slice | Path | Planned Role |
 |---|---|---|
-| 4.2 | `internal/configure/` | One Piece `templ` + vendored `htmx` configure UI and embedded CSS/JS assets. |
 | 5.1 | `Dockerfile`, `docker-compose.yaml`, `.github/workflows/` | Multi-stage static image, compose setup, CI checks, and hourly scrape workflow. |
 | 5.2 | E2E tests, `docs/QA-CHECKLIST.md` | End-to-end acceptance suite and manual Stremio/Nuvio QA docs. |

@@ -1,0 +1,132 @@
+package templates
+
+templ VerifyBadge(data VerifyBadgeData) {
+	if data.OK {
+		<span class="verify-badge is-ok fade-in" role="status">
+			<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+				<path d="M20 6 9 17l-5-5"></path>
+			</svg>
+			<span>{ data.Message }</span>
+		</span>
+	} else {
+		<span class="verify-badge is-error fade-in" role="status">
+			<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+				<circle cx="12" cy="12" r="10"></circle>
+				<line x1="12" y1="8" x2="12" y2="12"></line>
+				<line x1="12" y1="16" x2="12.01" y2="16"></line>
+			</svg>
+			<span>{ data.Message }</span>
+		</span>
+	}
+}
+
+templ InstallCard(data InstallCardData) {
+	<article class="wanted-card fade-in" aria-labelledby="wanted-title">
+		<span class="rivet rivet-tl" aria-hidden="true"></span>
+		<span class="rivet rivet-tr" aria-hidden="true"></span>
+		<span class="rivet rivet-bl" aria-hidden="true"></span>
+		<span class="rivet rivet-br" aria-hidden="true"></span>
+
+		<header class="wanted-header">
+			<div class="wanted-heading-group">
+				<h2 id="wanted-title" class="wanted-eyebrow">Wanted</h2>
+				<p class="wanted-sub">Your personal One Pace Debrid manifest is ready to sail.</p>
+			</div>
+			<div class="stamp-cluster">
+				if data.Encrypted {
+					<span class="wax-stamp wax-stamp-encrypted">
+						<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+							<rect x="3" y="11" width="18" height="11" rx="2"></rect>
+							<path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+						</svg>
+						ENCRYPTED
+					</span>
+				} else {
+					<span class="wax-stamp wax-stamp-dev">DEV MODE</span>
+				}
+				if data.ModeLabel != "" {
+					<span class="pill pill-gold">{ data.ModeLabel }</span>
+				}
+				if data.PasswordUsed {
+					<span class="pill pill-secure">Password Protected</span>
+				}
+			</div>
+		</header>
+
+		<div class="wanted-body">
+			if !data.Encrypted {
+				<div class="dev-warning" role="note">
+					<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"></path>
+						<line x1="12" y1="9" x2="12" y2="13"></line>
+						<line x1="12" y1="17" x2="12.01" y2="17"></line>
+					</svg>
+					<p><strong>Dev Mode Warning:</strong> This URL token is not encrypted because <code>CONFIG_SECRET</code> is unset. Do not share this link publicly.</p>
+				</div>
+			}
+
+			<a class="btn btn-primary" href={ templ.SafeURL(data.StremioURL) }>
+				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<polygon points="5 3 19 12 5 21 5 3"></polygon>
+				</svg>
+				1-Click Install in Stremio
+			</a>
+
+			<div class="field">
+				<label class="field-label" for="manifest-url">Copy HTTPS URL for Nuvio</label>
+				<div class="input-group">
+					<input
+						id="manifest-url"
+						type="text"
+						class="text-input"
+						readonly
+						value={ data.ManifestURL }
+						aria-describedby="nuvio-tip-text"
+					/>
+					<button
+						type="button"
+						class="btn btn-copy"
+						data-copy-target="#manifest-url"
+					>
+						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+							<rect x="9" y="9" width="13" height="13" rx="2"></rect>
+							<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+						</svg>
+						<span data-copy-label>Copy</span>
+					</button>
+				</div>
+			</div>
+
+			<div class="nuvio-tip" id="nuvio-tip-text">
+				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<circle cx="12" cy="12" r="10"></circle>
+					<line x1="12" y1="16" x2="12" y2="12"></line>
+					<line x1="12" y1="8" x2="12.01" y2="8"></line>
+				</svg>
+				<p><strong>Nuvio tip:</strong> Don't double-configure TorBox in Nuvio's native settings when using this addon's TorBox stream URLs.</p>
+			</div>
+		</div>
+
+		<footer class="wanted-footer">
+			<span class="field-hint">Bookmark this link if you want to adjust your settings later.</span>
+			<a class="btn btn-ghost" href={ templ.SafeURL(data.EditURL) }>
+				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<path d="M12 20h9"></path>
+					<path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5Z"></path>
+				</svg>
+				Edit / Reconfigure
+			</a>
+		</footer>
+	</article>
+}
+
+templ ErrorBanner(data ErrorBannerData) {
+	<div class="error-banner fade-in" role="alert">
+		<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+			<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"></path>
+			<line x1="12" y1="9" x2="12" y2="13"></line>
+			<line x1="12" y1="17" x2="12.01" y2="17"></line>
+		</svg>
+		<p>{ data.Message }</p>
+	</div>
+}

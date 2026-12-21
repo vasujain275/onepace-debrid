@@ -8,7 +8,7 @@ This document distinguishes **implemented** security primitives from **planned**
 - **Implemented (Slice 1.2):** Stateless config tokens, AES-256-GCM encryption, domain-separated HMAC-SHA256 signing, constant-time password verification, and masked edit views in [`internal/security/`](../internal/security/).
 - **Implemented (Slice 3.1):** Debrid cache isolation and TorBox API-key scrubbing in [`internal/debrid/cache.go`](../internal/debrid/cache.go) and [`internal/debrid/torbox/client.go`](../internal/debrid/torbox/client.go) (`requestdl?redirect=false`, redirect suppression, `scrub()`, non-wrapping `wrapNetErr`).
 - **Implemented (Slice 4.1):** HTTP-layer controls in [`internal/middleware/`](../internal/middleware/), [`internal/addon/handler.go`](../internal/addon/handler.go), [`internal/addon/service.go`](../internal/addon/service.go), and [`cmd/onepace/api.go`](../cmd/onepace/api.go): `302` redirect handler for `/c/{token}/play/{episodeID}` with defensive secret-in-URL refusal, `ADDON_PASSWORD` guards on addon routes, constant-time Bearer auth on `POST /admin/reload`, `CONFIG_SECRET` startup warning, `NoStoreNoReferrer`, per-IP `/play` rate limiting, `ClientIP` proxy trust gate, `/static/*` traversal protection, and redacted request logging.
-- **Planned (Slice 4.2):** Configure UI routes (`/configure`, `/c/{token}/configure`, `POST /api/configure/verify`, `POST /api/configure/generate`), `ADDON_PASSWORD` HTTP `401` enforcement on `/api/configure/generate`, `NoStoreNoReferrer` on configure responses, and `RATE_LIMIT_CONFIGURE_RPM` limiting.
+- **Implemented (Slice 4.2):** Configure UI controls in [`internal/configure/`](../internal/configure/) and [`cmd/onepace/api.go`](../cmd/onepace/api.go): `ADDON_PASSWORD` HTTP `401` enforcement on `POST /api/configure/generate`, `NoStoreNoReferrer` on `/configure`, `/c/{token}/configure`, and `/api/configure/*`, per-IP `RATE_LIMIT_CONFIGURE_RPM` limiting (default `20`), `16 KiB` body cap, `DecodeForEdit(token)` masked edit preview, `scrubSecret` on verify errors, `/ui/*` path traversal protection, `templ` auto-escaping, and zero external JS/CSS/font CDNs.
 
 ---
 
@@ -105,13 +105,20 @@ Sources: [`internal/middleware/`](../internal/middleware/), [`internal/addon/`](
 - **Admin reload auth:** `POST /admin/reload` returns `404` when `ADMIN_RELOAD_TOKEN` is unset and checks `Authorization: Bearer <token>` with `subtle.ConstantTimeCompare` (`401` on mismatch).
 - **Startup warning:** `NewApplication` logs a loud `WARN` when `CONFIG_SECRET` is unset (`v1p.` dev fallback).
 - **Log redaction:** `middleware.RequestLogger` passes `r.URL.RequestURI()` through `logging.RedactURL` and never logs raw tokens, query strings, or `Authorization` headers.
-- **Headers & throttling:** `middleware.NoStoreNoReferrer` sets `Cache-Control: no-store` and `Referrer-Policy: no-referrer` on `/c/{token}/play/{episodeID}`. `middleware.RateLimiter` enforces a per-IP token bucket (`RATE_LIMIT_PLAY_RPM`, code default `30`, returning `429` with `Retry-After: 60`) with idle bucket cleanup and `Stop()` on shutdown. `middleware.ClientIP` ignores `X-Forwarded-For` / `X-Real-IP` unless `TRUST_PROXY=true` (code default `false`).
+- **Headers & throttling:** `middleware.NoStoreNoReferrer` sets `Cache-Control: no-store` and `Referrer-Policy: no-referrer` on `/c/{token}/play/{episodeID}`. `middleware.RateLimiter` enforces a per-IP token bucket (`RATE_LIMIT_PLAY_RPM`, code default `60`, returning `429` with `Retry-After: 60`) with idle bucket cleanup and `Stop()` on shutdown. `middleware.ClientIP` honors `X-Forwarded-For` / `X-Real-IP` when `TRUST_PROXY=true` (code default `true`).
 - **Static path confinement:** `/static/*` normalizes paths with `filepath.Clean` + `filepath.Abs` and verifies the target resides strictly under `<DATA_DIR>/static/`, blocking traversal and directory listings.
+
+## Implemented Configure UI Controls (Slice 4.2)
+
+Sources: [`internal/configure/`](../internal/configure/), [`cmd/onepace/api.go`](../cmd/onepace/api.go)
+
+- **Server-side password gate:** `POST /api/configure/generate` returns `401` when `ADDON_PASSWORD` is set and the submitted password is missing or invalid (`ConfigCodec.VerifyPassword`).
+- **Headers & throttling:** `middleware.NoStoreNoReferrer` covers `/configure`, `/c/{token}/configure`, and `/api/configure/*`. `ConfigureLimiter` enforces `RATE_LIMIT_CONFIGURE_RPM` (default `20`, returning `429 Retry-After: 60`) on `/api/configure/verify` and `/api/configure/generate`, with `Stop()` on shutdown.
+- **Input bounds & secret scrubbing:** Both configure POST endpoints wrap `r.Body` in `http.MaxBytesReader` (`16 KiB`), and verification error text passes through `scrubSecret`.
+- **Masked edit preview:** `/c/{token}/configure` calls `DecodeForEdit(token)` so raw TorBox keys and `ADDON_PASSWORD` are never pre-filled or leaked; keeping an existing key requires the original valid token to be re-decoded server-side.
+- **Asset & XSS isolation:** `/ui/*` validates paths strictly against embedded `StaticFS` (`static/`), rejecting traversal and directory listings. `templ` auto-escapes all interpolated values; vendored `htmx.min.js` v2.0.4 and `styles.css` ship with zero external JS/CSS/font CDNs.
 
 ## Planned Security Controls (Not Yet Implemented)
 
-- **Configure UI routes (Slice 4.2):**
-  - Return `401` on `POST /api/configure/generate` when `ADDON_PASSWORD` is set and missing or invalid.
-  - Apply `middleware.NoStoreNoReferrer` on `/configure`, `/c/{token}/configure`, and `/api/configure/*`.
-  - Apply per-IP rate limiting (`RATE_LIMIT_CONFIGURE_RPM`) on `/api/configure/*`.
-  - Use `DecodeForEdit(token)` on `/c/{token}/configure` so raw TorBox keys and `ADDON_PASSWORD` are never pre-filled or leaked.
+- **Container & CI hardening (Slice 5.1):** Non-root static image, `.dockerignore` excluding `.env`/`cache/`/`.git`, and minimal workflow permissions.
+- **E2E security regression checks (Slice 5.2):** Full compiled-router verification suite.

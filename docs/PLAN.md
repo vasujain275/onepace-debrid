@@ -756,7 +756,7 @@ flowchart TD
 - [x] **Slice 3.1** — Debrid Interface, TorBox Client, File Matcher & TTL Cache
 - [x] **Slice 3.2** — Immutable In-Memory Catalog Store & Embedded Status MP4
 - [x] **Slice 4.1** — `chi` Server, Middleware & Stremio/Nuvio Addon Endpoints
-- [ ] **Slice 4.2** — One Piece-Themed `templ` + `htmx` Configure Web UI
+- [x] **Slice 4.2** — One Piece-Themed `templ` + `htmx` Configure Web UI
 - [ ] **Slice 5.1** — Multi-Stage Dockerfile, Compose & GitHub Actions Workflows
 - [ ] **Slice 5.2** — End-to-End Acceptance Verification, Docs Finalization & Release Readiness
 

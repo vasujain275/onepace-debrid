@@ -1,0 +1,251 @@
+package templates
+
+templ Layout(title string, version string, encrypted bool) {
+	<!DOCTYPE html>
+	<html lang="en">
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1"/>
+			<meta name="color-scheme" content="dark"/>
+			<meta
+				name="htmx-config"
+				content='{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"4..","swap":true},{"code":"5..","swap":true}]}'
+			/>
+			<title>{ title }</title>
+			<link rel="stylesheet" href="/ui/styles.css"/>
+			<script src="/ui/htmx.min.js" defer></script>
+		</head>
+		<body>
+			<a href="#main" class="skip-link">Skip to configuration form</a>
+			<!-- Subtle desktop margin watermarks (>= 1080px only) -->
+			<div class="crew-watermark crew-watermark-left" aria-hidden="true">
+				<svg viewBox="0 0 220 220" fill="none" xmlns="http://www.w3.org/2000/svg">
+					<circle cx="110" cy="110" r="96" stroke="#F2E6C9" stroke-width="1.5" stroke-dasharray="6 6"></circle>
+					<circle cx="110" cy="110" r="82" stroke="#EAB308" stroke-width="1"></circle>
+					<ellipse cx="110" cy="130" rx="78" ry="23" stroke="#F2E6C9" stroke-width="3"></ellipse>
+					<path d="M56 124C56 80 78 52 110 52C142 52 164 80 164 124" stroke="#EAB308" stroke-width="3" stroke-linejoin="round"></path>
+					<path d="M57 106C76 115 144 115 163 106L164 123C144 132 76 132 56 123Z" fill="#C81E1E" opacity="0.55"></path>
+					<path d="M110 26V40M42 66L52 74M178 66L168 74M72 38L79 50M148 38L141 50" stroke="#EAB308" stroke-width="2" stroke-linecap="round"></path>
+				</svg>
+			</div>
+			<div class="crew-watermark crew-watermark-right" aria-hidden="true">
+				<svg viewBox="0 0 220 220" fill="none" xmlns="http://www.w3.org/2000/svg">
+					<circle cx="110" cy="110" r="96" stroke="#F2E6C9" stroke-width="1.5" stroke-dasharray="6 6"></circle>
+					<circle cx="110" cy="110" r="82" stroke="#22C55E" stroke-width="1"></circle>
+					<g transform="translate(110 110)">
+						<path d="M-84 0H84" stroke="#F2E6C9" stroke-width="4" stroke-linecap="round"></path>
+						<rect x="-54" y="-12" width="6" height="24" rx="2" fill="#EAB308"></rect>
+						<rect x="-86" y="-5" width="32" height="10" rx="2" stroke="#22C55E" stroke-width="2.5"></rect>
+						<g transform="rotate(42)">
+							<path d="M-82 0H82" stroke="#F2E6C9" stroke-width="4" stroke-linecap="round"></path>
+							<rect x="46" y="-12" width="6" height="24" rx="2" fill="#EAB308"></rect>
+							<rect x="52" y="-5" width="32" height="10" rx="2" stroke="#22C55E" stroke-width="2.5"></rect>
+						</g>
+						<g transform="rotate(-42)">
+							<path d="M-82 0H82" stroke="#F2E6C9" stroke-width="4" stroke-linecap="round"></path>
+							<rect x="46" y="-12" width="6" height="24" rx="2" fill="#EAB308"></rect>
+							<rect x="52" y="-5" width="32" height="10" rx="2" stroke="#22C55E" stroke-width="2.5"></rect>
+						</g>
+						<circle cx="0" cy="0" r="10" stroke="#EAB308" stroke-width="2"></circle>
+					</g>
+				</svg>
+			</div>
+			<div class="page-shell">
+				<!-- Subtle decorative Log Pose compass rose -->
+				<svg
+					class="compass-backdrop"
+					viewBox="0 0 120 120"
+					fill="none"
+					aria-hidden="true"
+					focusable="false"
+				>
+					<circle cx="60" cy="60" r="54" stroke="currentColor" stroke-width="1.5" stroke-dasharray="4 4"></circle>
+					<circle cx="60" cy="60" r="44" stroke="currentColor" stroke-width="1.5"></circle>
+					<circle cx="60" cy="60" r="32" stroke="currentColor" stroke-width="1"></circle>
+					<path d="M60 4V20M60 100V116M4 60H20M100 60H116" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path>
+					<path d="M20 20L30 30M90 90L100 100M100 20L90 30M30 90L20 100" stroke="currentColor" stroke-width="1"></path>
+					<g class="compass-needle">
+						<polygon points="60,18 67,60 60,52 53,60" fill="#EAB308"></polygon>
+						<polygon points="60,102 67,60 60,68 53,60" fill="currentColor"></polygon>
+						<circle cx="60" cy="60" r="4.5" fill="#0B1320" stroke="#EAB308" stroke-width="1.5"></circle>
+					</g>
+				</svg>
+				<header class="site-header">
+					<div class="brand-row">
+						<div class="brand-emblem" aria-hidden="true">
+							<!-- Hand-crafted Straw Hat emblem SVG -->
+							<svg width="42" height="42" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+								<ellipse cx="32" cy="40" rx="27" ry="8.5" fill="#D99B1E" stroke="#F2E6C9" stroke-width="1.8"></ellipse>
+								<ellipse cx="32" cy="39" rx="23" ry="6.2" fill="#EAB308" opacity="0.55"></ellipse>
+								<path d="M16 37C16 23.5 22.8 15 32 15C41.2 15 48 23.5 48 37" fill="#EAB308" stroke="#F2E6C9" stroke-width="1.8" stroke-linejoin="round"></path>
+								<path d="M16.2 31.5C21.5 34.2 42.5 34.2 47.8 31.5L48 37.2C42.5 40.2 21.5 40.2 16 37.2L16.2 31.5Z" fill="#C81E1E" stroke="#7F1D1D" stroke-width="1"></path>
+								<path d="M23 20C25.5 18 28.5 17 32 17" stroke="#FEF08A" stroke-width="1.8" stroke-linecap="round" opacity="0.7"></path>
+								<path d="M14 40.5C22 44.5 42 44.5 50 40.5" stroke="#9A6B0E" stroke-width="1.4" stroke-linecap="round" opacity="0.65"></path>
+							</svg>
+						</div>
+						<div class="brand-text">
+							<p class="brand-eyebrow">Grand Line Streaming</p>
+							<h1 class="brand-title">One Pace Debrid</h1>
+							<p class="brand-subtitle">Configure your stateless Stremio &amp; Nuvio addon for TorBox-powered One Pace arcs.</p>
+						</div>
+					</div>
+					<div class="crew-strip" role="group" aria-label="Straw Hat crew emblems">
+						<span class="crew-badge crew-luffy" role="img" aria-label="Monkey D. Luffy — Straw Hat">
+							<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+								<title>Luffy — Straw Hat</title>
+								<ellipse cx="24" cy="30" rx="19" ry="5.6" fill="#D99B1E" stroke="#F2E6C9" stroke-width="1.5"></ellipse>
+								<path d="M12.5 28.2C12.5 18.2 17.6 12.2 24 12.2C30.4 12.2 35.5 18.2 35.5 28.2" fill="#EAB308" stroke="#F2E6C9" stroke-width="1.5" stroke-linejoin="round"></path>
+								<path d="M12.7 24C16.8 25.8 31.2 25.8 35.3 24L35.5 28.3C31.2 30.2 16.8 30.2 12.5 28.3Z" fill="#C81E1E"></path>
+								<path d="M18 16.2C20 14.8 22 14.1 24 14.1" stroke="#FEF08A" stroke-width="1.5" stroke-linecap="round" opacity="0.85"></path>
+								<path d="M21 35.2L27 41.2M27 35.2L21 41.2" stroke="#EF4444" stroke-width="1.8" stroke-linecap="round"></path>
+							</svg>
+						</span>
+						<span class="crew-badge crew-zoro" role="img" aria-label="Roronoa Zoro — Santoryu">
+							<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+								<title>Zoro — Three Sword Style</title>
+								<path d="M7 24H41" stroke="#CBD5E1" stroke-width="2.1" stroke-linecap="round"></path>
+								<rect x="30" y="20.4" width="2.5" height="7.2" rx="1" fill="#EAB308"></rect>
+								<path d="M32.5 24H40" stroke="#22C55E" stroke-width="3.2" stroke-linecap="round"></path>
+								<g transform="rotate(42 24 24)">
+									<path d="M7 24H41" stroke="#F2E6C9" stroke-width="2.1" stroke-linecap="round"></path>
+									<rect x="15.5" y="20.4" width="2.5" height="7.2" rx="1" fill="#EAB308"></rect>
+									<path d="M8 24H15.5" stroke="#22C55E" stroke-width="3.2" stroke-linecap="round"></path>
+								</g>
+								<g transform="rotate(-42 24 24)">
+									<path d="M7 24H41" stroke="#F2E6C9" stroke-width="2.1" stroke-linecap="round"></path>
+									<rect x="30" y="20.4" width="2.5" height="7.2" rx="1" fill="#EAB308"></rect>
+									<path d="M32.5 24H40" stroke="#22C55E" stroke-width="3.2" stroke-linecap="round"></path>
+								</g>
+							</svg>
+						</span>
+						<span class="crew-badge crew-nami" role="img" aria-label="Nami — Tangerine and Wave">
+							<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+								<title>Nami — Clima-Tact &amp; Tangerine</title>
+								<circle cx="23.5" cy="23.5" r="9.5" fill="#FB923C" stroke="#F2E6C9" stroke-width="1.3"></circle>
+								<path d="M23.5 14C23.5 11.2 25.2 9.4 27.6 8.8" stroke="#86EFAC" stroke-width="1.6" stroke-linecap="round"></path>
+								<path d="M24 12.2C28 9.2 32.5 9.8 33.2 12.8C30.4 14.8 26.8 14.4 24 12.2Z" fill="#22C55E"></path>
+								<path d="M18.2 19.6C19.5 18 21.4 17.2 23.2 17.2" stroke="#FED7AA" stroke-width="1.4" stroke-linecap="round" opacity="0.85"></path>
+								<path d="M8.5 34.2C12.5 29.8 17.8 29.8 22 33.6C26 37.2 31.8 37.2 36.2 32.2C37.5 30.8 39 31.4 39.5 32.5" stroke="#38BDF8" stroke-width="2.4" stroke-linecap="round"></path>
+								<path d="M12.5 38.8C16.2 36.6 19.8 36.8 23.2 39C26.4 41 30.4 41 34 38.4" stroke="#7DD3FC" stroke-width="1.5" stroke-linecap="round" opacity="0.75"></path>
+							</svg>
+						</span>
+						<span class="crew-badge crew-sanji" role="img" aria-label="Sanji — Swirl and Flame">
+							<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+								<title>Sanji — Diable Jambe Swirl</title>
+								<path d="M29.5 10C34.2 14.8 36.5 20.6 34.5 27.2C33.4 30.8 30.8 33.6 27.4 35.2C29.8 31.2 29.2 26.2 26.2 23C27.5 27.8 25.5 32.2 21.8 34.8C20.2 30.2 21.4 25.4 24.4 21.8C25.8 18 28 14.2 29.5 10Z" fill="#F59E0B" stroke="#FEF08A" stroke-width="1.1" stroke-linejoin="round"></path>
+								<path d="M11 21C16.2 16.2 24.6 16.6 28 22.2C30.4 26.2 28.6 31.4 24.4 32.6C21 33.6 17.8 31.6 17.6 28.4C17.4 25.8 19.4 24 21.6 24.4C23.3 24.7 24.2 26.2 23.6 27.8" stroke="#F2E6C9" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"></path>
+							</svg>
+						</span>
+						<span class="crew-badge crew-chopper" role="img" aria-label="Tony Tony Chopper — Hat and Sakura">
+							<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+								<title>Chopper — Doctor's Hat &amp; Sakura</title>
+								<path d="M14.5 27C14.5 17.8 18.6 12.2 24 12.2C29.4 12.2 33.5 17.8 33.5 27" fill="#38BDF8" stroke="#F2E6C9" stroke-width="1.4" stroke-linejoin="round"></path>
+								<ellipse cx="24" cy="29.5" rx="15.5" ry="5.5" fill="#F472B6" stroke="#F2E6C9" stroke-width="1.4"></ellipse>
+								<path d="M14.3 24.8C17.8 26.5 30.2 26.5 33.7 24.8L33.5 28.5C30 30.2 18 30.2 14.5 28.5Z" fill="#EC4899"></path>
+								<path d="M20.2 17.2L27.8 23.4M27.8 17.2L20.2 23.4" stroke="#F2E6C9" stroke-width="2.3" stroke-linecap="round"></path>
+								<g transform="translate(36.5 36.5)">
+									<circle cx="0" cy="-3.2" r="2.1" fill="#F9A8D4"></circle>
+									<circle cx="3" cy="-1" r="2.1" fill="#F9A8D4"></circle>
+									<circle cx="1.9" cy="2.6" r="2.1" fill="#F9A8D4"></circle>
+									<circle cx="-1.9" cy="2.6" r="2.1" fill="#F9A8D4"></circle>
+									<circle cx="-3" cy="-1" r="2.1" fill="#F9A8D4"></circle>
+									<circle cx="0" cy="0" r="1.4" fill="#FEF08A"></circle>
+								</g>
+							</svg>
+						</span>
+					</div>
+					<div class="status-strip" role="group" aria-label="Addon status">
+						if version != "" {
+							<span class="pill pill-version">v{ version }</span>
+						}
+						if encrypted {
+							<span class="pill pill-secure">
+								<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+									<rect x="3" y="11" width="18" height="11" rx="2"></rect>
+									<path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+								</svg>
+								AES-256-GCM Encrypted
+							</span>
+						} else {
+							<span class="pill pill-dev">
+								<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+									<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"></path>
+									<line x1="12" y1="9" x2="12" y2="13"></line>
+									<line x1="12" y1="17" x2="12.01" y2="17"></line>
+								</svg>
+								Dev Mode: Unencrypted
+							</span>
+						}
+					</div>
+				</header>
+				<main id="main" class="main-content">
+					{ children... }
+				</main>
+				<footer class="site-footer">
+					<div class="footer-divider" aria-hidden="true">
+						<!-- Thousand Sunny & anchor emblem -->
+						<svg class="sunny-crest" width="24" height="24" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+							<circle cx="18" cy="18" r="12" fill="rgba(234,179,8,0.12)" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2.5 2.5"></circle>
+							<path d="M18 3.5L20 9.5H16L18 3.5ZM18 32.5L20 26.5H16L18 32.5ZM3.5 18L9.5 16V20L3.5 18ZM32.5 18L26.5 16V20L32.5 18ZM7.8 7.8L13.2 10.6L10.6 13.2L7.8 7.8ZM28.2 7.8L25.4 13.2L22.8 10.6L28.2 7.8ZM7.8 28.2L10.6 22.8L13.2 25.4L7.8 28.2ZM28.2 28.2L22.8 25.4L25.4 22.8L28.2 28.2Z" fill="#EAB308"></path>
+							<circle cx="18" cy="18" r="7.2" fill="#111C2E" stroke="#F2E6C9" stroke-width="1.4"></circle>
+							<circle cx="15.7" cy="16.8" r="1" fill="#F2E6C9"></circle>
+							<circle cx="20.3" cy="16.8" r="1" fill="#F2E6C9"></circle>
+							<path d="M15.4 20.1C16.2 21.1 19.8 21.1 20.6 20.1" stroke="#EAB308" stroke-width="1.3" stroke-linecap="round"></path>
+						</svg>
+					</div>
+					<p>Unofficial community addon honoring the One Pace fan-edit project. Not affiliated with Toei Animation, Shueisha, or Eiichiro Oda.</p>
+					<p>Stateless by design — your TorBox API key stays sealed inside your personal install URL.</p>
+				</footer>
+			</div>
+			<script>
+				(function () {
+					document.addEventListener("click", function (ev) {
+						var toggleBtn = ev.target.closest("[data-toggle-password]");
+						if (toggleBtn) {
+							var inputId = toggleBtn.getAttribute("data-toggle-password");
+							var input = document.getElementById(inputId);
+							if (!input) return;
+							var isHidden = input.type === "password";
+							input.type = isHidden ? "text" : "password";
+							toggleBtn.setAttribute("aria-pressed", isHidden ? "true" : "false");
+							toggleBtn.setAttribute(
+								"aria-label",
+								isHidden ? "Hide secret value" : "Show secret value"
+							);
+							return;
+						}
+
+						var copyBtn = ev.target.closest("[data-copy-target]");
+						if (copyBtn) {
+							var selector = copyBtn.getAttribute("data-copy-target");
+							var target = document.querySelector(selector);
+							if (!target) return;
+							var text = target.value || target.textContent || "";
+							var label = copyBtn.querySelector("[data-copy-label]") || copyBtn;
+							var original = label.textContent;
+							var markCopied = function () {
+								copyBtn.classList.add("is-copied");
+								label.textContent = "Copied!";
+								window.setTimeout(function () {
+									copyBtn.classList.remove("is-copied");
+									label.textContent = original;
+								}, 1800);
+							};
+							if (navigator.clipboard && navigator.clipboard.writeText) {
+								navigator.clipboard.writeText(text).then(markCopied).catch(function () {
+									target.select();
+									document.execCommand("copy");
+									markCopied();
+								});
+							} else {
+								target.select();
+								document.execCommand("copy");
+								markCopied();
+							}
+						}
+					});
+				})();
+			</script>
+		</body>
+	</html>
+}

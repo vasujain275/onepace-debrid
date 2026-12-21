@@ -1,6 +1,6 @@
 # Operations — `onepace-debrid`
 
-> **Status:** Covers `onepace serve` and `onepace scrape` implemented through **Slice 4.1**. Configure UI (`Slice 4.2`), Dockerfile/Compose/GitHub Actions (`Slice 5.1`), and E2E/QA checklists (`Slice 5.2`) are **planned, not yet implemented**.
+> **Status:** Covers `onepace serve`, `onepace scrape`, and the Configure UI implemented through **Slice 4.2** (plus live-upstream scraper fix). Dockerfile/Compose/GitHub Actions (`Slice 5.1`) and E2E/QA checklists (`Slice 5.2`) are **planned, not yet implemented**.
 
 ## CLI Subcommands
 
@@ -26,15 +26,15 @@ Code defaults come from [`cmd/onepace/api.go`](../cmd/onepace/api.go). Where [`.
 | `LOG_LEVEL` | `info` | `info` | `debug` \| `info` \| `warn` \| `error`. |
 | `LOG_FORMAT` | `json` | `json` | `json` \| `text` (writes to `stderr`). |
 | `DATA_DIR` | `.` | `.` | Directory containing `data/index.json`, `meta/series/onepace.json`, `catalog/series/seriesCatalog.json`, and `static/`. |
-| `TRUST_PROXY` | `false` | `true` | Enables reading `X-Forwarded-For` / `X-Real-IP` for client IP (rate limiting + TorBox `user_ip`) and `X-Forwarded-Proto` / `X-Forwarded-Host` for `BaseURL`. |
+| `TRUST_PROXY` | `true` | `true` | Enables reading `X-Forwarded-For` / `X-Real-IP` for client IP (rate limiting + TorBox `user_ip`) and `X-Forwarded-Proto` / `X-Forwarded-Host` for `BaseURL`. |
 | `CONFIG_SECRET` | `""` | `""` | Optional 32-byte standard base64 key (`openssl rand -base64 32`). Enables AES-256-GCM `v1e.` config tokens. Unset logs a loud startup `WARN` and falls back to unencrypted `v1p.` tokens. |
 | `ADDON_PASSWORD` | `""` | `""` | Optional. When set, HMAC-SHA256-signs `/c/{token}/*` tokens, sets `configurationRequired: true` on bare `GET /manifest.json`, and returns `403` on unprefixed catalog/meta/stream routes. |
 | `ADMIN_RELOAD_TOKEN` | `""` | `""` | Optional Bearer token enabling `POST /admin/reload`. When unset, the endpoint returns `404`. |
 | `TORBOX_API_BASE` | `https://api.torbox.app/v1/api` | *(unset)* | Optional override for TorBox REST v1 base URL (useful for testing/proxies). |
 | `TORBOX_CACHE_TTL_CACHED` | `5m` | `5m` | TTL for cached `checkcached` entries (`infoHash`-keyed). |
 | `TORBOX_CACHE_TTL_UNCACHED` | `1m` | `1m` | TTL for uncached `checkcached` entries (`infoHash`-keyed). |
-| `RATE_LIMIT_PLAY_RPM` | `30` | `60` | Per-IP token-bucket limit (requests/min) on `GET /c/{token}/play/{episodeID}`. Values `<= 0` disable limiting. |
-| `RATE_LIMIT_CONFIGURE_RPM` | *(planned, Slice 4.2)* | `20` | Not yet wired in `cmd/onepace/api.go`; reserved for `/api/configure/*`. |
+| `RATE_LIMIT_PLAY_RPM` | `60` | `60` | Per-IP token-bucket limit (requests/min) on `GET /c/{token}/play/{episodeID}`. Values `<= 0` disable limiting. |
+| `RATE_LIMIT_CONFIGURE_RPM` | `20` | `20` | Per-IP token-bucket limit (requests/min) on `POST /api/configure/*`. Values `<= 0` disable limiting. |
 
 There is **no `TORBOX_API_KEY` env var** — each user provides their own key inside the `/c/{token}/...` config token or runs keyless P2P.
 
@@ -59,7 +59,7 @@ Source: [`cmd/onepace/main.go`](../cmd/onepace/main.go)
 - **Invalid `CONFIG_SECRET`:** Non-empty values that fail base64 decoding or are not 32 bytes abort startup.
 - **Missing/empty catalog:** `store.Load(DATA_DIR)` runs at startup; missing/invalid JSON or an empty episode map aborts startup.
 - **HTTP server timeouts:** `ReadHeaderTimeout: 10s`, `WriteTimeout: 30s`, `IdleTimeout: 120s`.
-- **Graceful shutdown:** On `SIGINT` / `SIGTERM`, `srv.Shutdown` drains in-flight requests for up to `30s`, and `PlayLimiter.Stop()` halts the rate-limiter cleanup goroutine.
+- **Graceful shutdown:** On `SIGINT` / `SIGTERM`, `srv.Shutdown` drains in-flight requests for up to `30s`, and `ConfigureLimiter.Stop()` + `PlayLimiter.Stop()` halt rate-limiter cleanup goroutines.
 
 ## Zero-Downtime Catalog Reload
 
@@ -97,8 +97,15 @@ curl -fsS http://localhost:8080/healthz
 
 Returns `200 OK` with `{"status":"ok","episodes":<N>,"loadedAt":"<RFC3339>"}`.
 
+## Template Generation (`templ`)
+
+After editing any file under `internal/configure/templates/*.templ`, regenerate the `*_templ.go` files via:
+
+```sh
+task templ   # runs: templ generate ./internal/configure/templates
+```
+
 ## Planned Operations (Not Yet Implemented)
 
-- **Slice 4.2:** `internal/configure` web UI (`/configure`, `/api/configure/*`) and `RATE_LIMIT_CONFIGURE_RPM` wiring.
 - **Slice 5.1:** `Dockerfile`, `docker-compose.yaml`, `.github/workflows/ci.yml`, and hourly `.github/workflows/scrape.yml` (with optional `RELOAD_URL` + `ADMIN_RELOAD_TOKEN` webhook).
 - **Slice 5.2:** End-to-end verification suite and `docs/QA-CHECKLIST.md`.

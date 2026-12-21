@@ -1,0 +1,320 @@
+package templates
+
+import "github.com/vasujain275/onepace-debrid/internal/security"
+
+type ConfigurePageData struct {
+	Version          string
+	Encrypted        bool
+	PasswordRequired bool
+	IsEditMode       bool
+	ExistingToken    string
+	HasExistingKey   bool
+	MaskedKey        string
+	AllowUncached    bool
+	P2PFallback      bool
+	Seed             security.SeedMode
+	BaseURL          string
+	ErrorMessage     string
+}
+
+type VerifyBadgeData struct {
+	OK      bool
+	Message string
+}
+
+type InstallCardData struct {
+	StremioURL   string
+	ManifestURL  string
+	EditURL      string
+	Encrypted    bool
+	PasswordUsed bool
+	ModeLabel    string
+}
+
+type ErrorBannerData struct {
+	Message string
+}
+
+templ ConfigurePage(data ConfigurePageData) {
+	@Layout("Configure — One Pace Debrid", data.Version, data.Encrypted) {
+		<section class="card" aria-labelledby="config-heading">
+			<h2 id="config-heading" class="sr-only">Addon Configuration</h2>
+			<form
+				class="config-form"
+				method="post"
+				action="/api/configure/generate"
+				hx-post="/api/configure/generate"
+				hx-target="#install-result"
+				hx-swap="innerHTML"
+				hx-indicator="#gen-spinner"
+			>
+				if data.IsEditMode {
+					<div class="edit-notice" role="status">
+						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+							<path d="M12 20h9"></path>
+							<path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5Z"></path>
+						</svg>
+						<p>Editing your existing addon configuration. Save your changes to generate an updated install link.</p>
+					</div>
+				}
+
+				<!-- Section 1: TorBox Credentials -->
+				<div class="form-section">
+					<div class="section-header">
+						<h3 class="section-title">
+							<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+								<circle cx="7.5" cy="15.5" r="5.5"></circle>
+								<path d="m21 2-9.6 9.6"></path>
+								<path d="m15.5 7.5 3 3L22 7l-3-3"></path>
+							</svg>
+							TorBox Account
+						</h3>
+						<a
+							class="text-link"
+							href="https://torbox.app/settings"
+							target="_blank"
+							rel="noopener noreferrer"
+						>
+							Get API Key
+							<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+								<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+								<polyline points="15 3 21 3 21 9"></polyline>
+								<line x1="10" y1="14" x2="21" y2="3"></line>
+							</svg>
+						</a>
+					</div>
+
+					if data.IsEditMode && data.HasExistingKey {
+						<input type="hidden" name="existing_token" value={ data.ExistingToken }/>
+						<div class="saved-key-box">
+							<div class="saved-key-row">
+								<span class="saved-key-label">Saved key on token</span>
+								<code class="masked-key">{ data.MaskedKey }</code>
+							</div>
+							<label class="keep-key-check">
+								<input type="checkbox" name="keep_existing_key" value="on" checked/>
+								<span>Keep saved TorBox key</span>
+							</label>
+							<p class="field-hint">Toggle options below without retyping your key. Entering a new API key overrides the saved key.</p>
+						</div>
+					}
+
+					<div class="field">
+						<label class="field-label" for="torbox_key">
+							TorBox API Key
+							if data.IsEditMode && data.HasExistingKey {
+								<span class="field-hint"> (optional replacement)</span>
+							} else {
+								<span class="field-hint"> (optional for P2P-only mode)</span>
+							}
+						</label>
+						<div class="input-wrap">
+							<input
+								id="torbox_key"
+								name="torbox_key"
+								type="password"
+								class="text-input has-toggle"
+								placeholder="Paste your TorBox API key..."
+								autocomplete="off"
+								spellcheck="false"
+								aria-describedby="torbox_key_hint"
+							/>
+							<button
+								type="button"
+								class="icon-toggle-btn"
+								data-toggle-password="torbox_key"
+								aria-pressed="false"
+								aria-label="Show secret value"
+								aria-controls="torbox_key"
+							>
+								<svg class="icon-show" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+									<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8Z"></path>
+									<circle cx="12" cy="12" r="3"></circle>
+								</svg>
+								<svg class="icon-hide" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+									<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"></path>
+									<path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"></path>
+									<line x1="1" y1="1" x2="23" y2="23"></line>
+								</svg>
+							</button>
+						</div>
+						<p id="torbox_key_hint" class="field-hint">Used to resolve instant cached debrid streams directly from TorBox.</p>
+					</div>
+
+					<div class="verify-row">
+						<button
+							type="button"
+							class="btn btn-secondary"
+							hx-post="/api/configure/verify"
+							hx-include="#torbox_key"
+							hx-target="#verify-result"
+							hx-swap="innerHTML"
+							hx-indicator="#verify-spinner"
+						>
+							<span id="verify-spinner" class="spinner htmx-indicator" aria-hidden="true"></span>
+							<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+								<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"></path>
+								<path d="m9 12 2 2 4-4"></path>
+							</svg>
+							Verify Key
+						</button>
+						<div id="verify-result" class="verify-slot" aria-live="polite"></div>
+					</div>
+				</div>
+
+				<!-- Conditional Addon Password -->
+				if data.PasswordRequired {
+					<div class="form-section">
+						<h3 class="section-title">
+							<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+								<rect x="3" y="11" width="18" height="11" rx="2"></rect>
+								<path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+							</svg>
+							Instance Access Password
+						</h3>
+						<div class="field">
+							<label class="field-label" for="addon_password">Addon Password</label>
+							<div class="input-wrap">
+								<input
+									id="addon_password"
+									name="addon_password"
+									type="password"
+									class="text-input has-toggle"
+									placeholder="Enter instance password..."
+									autocomplete="off"
+									required
+								/>
+								<button
+									type="button"
+									class="icon-toggle-btn"
+									data-toggle-password="addon_password"
+									aria-pressed="false"
+									aria-label="Show secret value"
+									aria-controls="addon_password"
+								>
+									<svg class="icon-show" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+										<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8Z"></path>
+										<circle cx="12" cy="12" r="3"></circle>
+									</svg>
+									<svg class="icon-hide" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+										<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"></path>
+										<path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"></path>
+										<line x1="1" y1="1" x2="23" y2="23"></line>
+									</svg>
+								</button>
+							</div>
+							<p class="field-hint">This private instance requires a password to generate a signed install URL.</p>
+						</div>
+					</div>
+				}
+
+				<!-- Section 2: Stream & Torrent Preferences -->
+				<div class="form-section">
+					<h3 class="section-title">
+						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+							<circle cx="12" cy="12" r="10"></circle>
+							<polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"></polygon>
+						</svg>
+						Playback &amp; Torrent Settings
+					</h3>
+
+					<div class="toggle-list">
+						<label class="toggle-item" for="allow_uncached">
+							<span class="toggle-copy">
+								<span class="toggle-title">Allow Uncached</span>
+								<span class="toggle-desc">Show uncached TorBox torrents that queue for download when selected.</span>
+							</span>
+							<span class="switch">
+								<input
+									id="allow_uncached"
+									name="allow_uncached"
+									type="checkbox"
+									value="on"
+									if data.AllowUncached {
+										checked
+									}
+								/>
+								<span class="switch-track" aria-hidden="true"></span>
+							</span>
+						</label>
+
+						<label class="toggle-item" for="p2p_fallback">
+							<span class="toggle-copy">
+								<span class="toggle-title">P2P Fallback</span>
+								<span class="toggle-desc">Include direct peer-to-peer torrent streams when TorBox isn't configured or unavailable.</span>
+							</span>
+							<span class="switch">
+								<input
+									id="p2p_fallback"
+									name="p2p_fallback"
+									type="checkbox"
+									value="on"
+									if data.P2PFallback {
+										checked
+									}
+								/>
+								<span class="switch-track" aria-hidden="true"></span>
+							</span>
+						</label>
+					</div>
+
+					<fieldset class="seed-fieldset">
+						<legend class="seed-legend">TorBox Seed Mode</legend>
+						<div class="segmented" role="radiogroup" aria-label="Seed Mode">
+							<label class="seg-option">
+								<input
+									type="radio"
+									name="seed"
+									value="1"
+									if data.Seed == security.SeedAuto {
+										checked
+									}
+								/>
+								<span class="seg-label">Auto</span>
+							</label>
+							<label class="seg-option">
+								<input
+									type="radio"
+									name="seed"
+									value="2"
+									if data.Seed == security.SeedYes {
+										checked
+									}
+								/>
+								<span class="seg-label">Seed</span>
+							</label>
+							<label class="seg-option">
+								<input
+									type="radio"
+									name="seed"
+									value="3"
+									if data.Seed == security.SeedNo {
+										checked
+									}
+								/>
+								<span class="seg-label">Don't Seed</span>
+							</label>
+						</div>
+						<p class="field-hint">Controls whether TorBox seeds newly added One Pace torrents after caching completes.</p>
+					</fieldset>
+				</div>
+
+				<button type="submit" class="btn btn-primary">
+					<span id="gen-spinner" class="spinner htmx-indicator" aria-hidden="true"></span>
+					<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<circle cx="12" cy="12" r="9"></circle>
+						<circle cx="12" cy="12" r="2.5"></circle>
+						<path d="M12 3v6.5M12 14.5V21M3 12h6.5M14.5 12H21M5.6 5.6l4.6 4.6M13.8 13.8l4.6 4.6M18.4 5.6l-4.6 4.6M10.2 13.8l-4.6 4.6"></path>
+					</svg>
+					Set Sail — Generate Install Link
+				</button>
+			</form>
+		</section>
+
+		<div id="install-result" class="install-result" aria-live="polite">
+			if data.ErrorMessage != "" {
+				@ErrorBanner(ErrorBannerData{Message: data.ErrorMessage})
+			}
+		</div>
+	}
+}
