@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns="https://www.rssboard.org/rss-specification" xmlns:torrent="http://xmlns.ezrss.it/0.1/">
+  <channel>
+    <title>One Pace Releases</title>
+    <link>https://onepace.net/en/releases</link>
+    <description>Latest One Pace torrent releases</description>
+
+    <!-- 1. Regular episode with full metadata, en-dash ranges, duplicate tracker, enclosure -->
+    <item>
+      <title>[One Pace][1097-1098] Egghead 23 [1080p][A2AF36C9].mkv</title>
+      <link>https://onepace.net/en/watch/egghead-23</link>
+      <pubDate>Sun, 20 Dec 2026 22:00:00 GMT</pubDate>
+      <category domain="https://onepace.net/releases">cut/regular</category>
+      <enclosure type="application/x-bittorrent" url="https://onepace.net/torrents/0123456789abcdef0123456789abcdef01234567.torrent" length="44969"/>
+      <torrent:infoHash>0123456789ABCDEF0123456789abcdef01234567</torrent:infoHash>
+      <torrent:fileName>[One Pace][1097-1098] Egghead 23 [1080p][A2AF36C9].mkv.torrent</torrent:fileName>
+      <torrent:magnetURI>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&amp;dn=%5BOne+Pace%5D%5B1097-1098%5D+Egghead+23+%5B1080p%5D%5BA2AF36C9%5D.mkv&amp;tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&amp;tr=http%3A%2F%2Fnyaa.tracker.wf%3A7777%2Fannounce&amp;tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce</torrent:magnetURI>
+      <description><![CDATA[<dl>
+        <dt>Covered manga chapters</dt><dd>1097&#8211;1098</dd>
+        <dt>Covered anime episodes</dt><dd>1130–1131</dd>
+        <dt>Resolution</dt><dd>1080p</dd>
+        <dt>Subtitle tracks</dt><dd>de, en, fr</dd>
+        <dt>Dubtitles</dt><dd>en, </dd>
+        <dt>Audio tracks</dt><dd>en, ja</dd>
+      </dl>]]></description>
+    </item>
+
+    <!-- 2. Extended cut episode with Changelog details block -->
+    <item>
+      <title>[One Pace][1097-1098] Egghead 23 - Extended Cut [1080p][8CDE785C].mkv</title>
+      <link>https://onepace.net/en/watch/egghead-23-extended</link>
+      <pubDate>Sun, 20 Dec 2026 22:05:00 +0000</pubDate>
+      <category domain="https://onepace.net/releases">cut/extended</category>
+      <enclosure type="application/x-bittorrent" url="https://onepace.net/torrents/1111111111111111111111111111111111111111.torrent" length="45120"/>
+      <torrent:infoHash>1111111111111111111111111111111111111111</torrent:infoHash>
+      <torrent:fileName>[One Pace][1097-1098] Egghead 23 - Extended Cut [1080p][8CDE785C].mkv.torrent</torrent:fileName>
+      <torrent:magnetURI>magnet:?xt=urn:btih:1111111111111111111111111111111111111111&amp;dn=%5BOne+Pace%5D%5B1097-1098%5D+Egghead+23+-+Extended+Cut+%5B1080p%5D%5B8CDE785C%5D.mkv&amp;tr=http%3A%2F%2Fnyaa.tracker.wf%3A7777%2Fannounce</torrent:magnetURI>
+      <description><![CDATA[<dl>
+        <dt>Covered manga chapters</dt><dd>1097–1098</dd>
+        <dt>Covered anime episodes</dt><dd>1130—1132</dd>
+        <dt>Resolution</dt><dd>1080p</dd>
+        <dt>Audio tracks</dt><dd>ja</dd>
+        <dt>Subtitle tracks</dt><dd>en</dd>
+      </dl>
+      <details open="true"><summary>Changelog</summary><p>Restored extended flashback scene.</p></details>]]></description>
+    </item>
+
+    <!-- 3. Older item without <dl> metadata, CRC32 only in magnet dn= -->
+    <item>
+      <title>[One Pace][1-2] Romance Dawn 01 [720p]</title>
+      <link>https://onepace.net/en/watch/romance-dawn-01</link>
+      <pubDate>Mon, 01 Jan 2024 12:00:00 GMT</pubDate>
+      <category domain="https://onepace.net/releases">cut/regular</category>
+      <enclosure type="application/x-bittorrent" url="https://onepace.net/torrents/2222222222222222222222222222222222222222.torrent" length="22000"/>
+      <torrent:infoHash>2222222222222222222222222222222222222222</torrent:infoHash>
+      <torrent:fileName>[One Pace][1-2] Romance Dawn 01 [720p][deadbeef].mkv.torrent</torrent:fileName>
+      <torrent:magnetURI>magnet:?xt=urn:btih:2222222222222222222222222222222222222222&amp;dn=Romance+Dawn+01+%5Bcafebabe%5D.mkv</torrent:magnetURI>
+      <description><![CDATA[Plain text description from an older release.]]></description>
+    </item>
+
+    <!-- 4. Multi-episode batch pack (01-24) -->
+    <item>
+      <title>[One Pace][155-217] Skypiea 01-24 [1080p][3333AAAA].mkv</title>
+      <link>https://onepace.net/en/watch/skypiea</link>
+      <pubDate>Sat, 15 Jun 2024 18:30:00 GMT</pubDate>
+      <category domain="https://onepace.net/releases">cut/regular</category>
+      <enclosure type="application/x-bittorrent" url="https://onepace.net/torrents/3333333333333333333333333333333333333333.torrent" length="98000"/>
+      <torrent:infoHash>3333333333333333333333333333333333333333</torrent:infoHash>
+      <torrent:fileName>[One Pace][155-217] Skypiea 01-24 [1080p][3333AAAA].mkv.torrent</torrent:fileName>
+      <torrent:magnetURI>magnet:?xt=urn:btih:3333333333333333333333333333333333333333&amp;tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce</torrent:magnetURI>
+      <description><![CDATA[<dl><dt>Resolution</dt><dd>1080p</dd></dl>]]></description>
+    </item>
+
+    <!-- 5. Item missing <enclosure>, extended cut inferred from title -->
+    <item>
+      <title>[One Pace][900-901] Wano 05 - Extended Cut [1080p][5555BBBB].mkv</title>
+      <link>https://onepace.net/en/watch/wano-05</link>
+      <pubDate>not-a-valid-date</pubDate>
+      <torrent:infoHash>5555555555555555555555555555555555555555</torrent:infoHash>
+      <torrent:fileName>[One Pace][900-901] Wano 05 - Extended Cut [1080p][5555BBBB].mkv.torrent</torrent:fileName>
+      <torrent:magnetURI>magnet:?xt=urn:btih:5555555555555555555555555555555555555555</torrent:magnetURI>
+      <description><![CDATA[<dl><dt>Resolution</dt><dd>1080p</dd></dl>]]></description>
+    </item>
+
+    <!-- 6. Item with malformed/unclosed HTML inside CDATA -->
+    <item>
+      <title>[One Pace][42-43] Baratie 02 [1080p][6666CCCC].mkv</title>
+      <link>https://onepace.net/en/watch/baratie-02</link>
+      <pubDate>02 Feb 25 10:00 GMT</pubDate>
+      <category domain="https://onepace.net/releases">cut/regular</category>
+      <enclosure type="application/x-bittorrent" url="https://onepace.net/torrents/6666666666666666666666666666666666666666.torrent" length="30000"/>
+      <torrent:infoHash>6666666666666666666666666666666666666666</torrent:infoHash>
+      <torrent:fileName>[One Pace][42-43] Baratie 02 [1080p][6666CCCC].mkv.torrent</torrent:fileName>
+      <torrent:magnetURI>magnet:?xt=urn:btih:6666666666666666666666666666666666666666</torrent:magnetURI>
+      <description><![CDATA[<dl><dt>Resolution<dd>1080p<dt>Broken<dt>Audio tracks</dt><dd>ja, <b>en</dd><details open><summary>Note</summary>unclosed tag]]></description>
+    </item>
+  </channel>
+</rss>

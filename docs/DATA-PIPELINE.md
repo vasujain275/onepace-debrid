@@ -1,6 +1,6 @@
 # Data Pipeline & Ingest Status
 
-This document distinguishes the **implemented** Slice 2.1 ingest layer from **planned** enrichment, subtitle, Kai, and runner components.
+This document distinguishes the **implemented** Slice 2.1–2.2 ingest and enrichment layers from **planned** subtitle, Kai, and runner components.
 
 ## Implementation Status
 
@@ -9,8 +9,10 @@ This document distinguishes the **implemented** Slice 2.1 ingest layer from **pl
   - [`internal/scraper/sheets.go`](../internal/scraper/sheets.go) — Google Sheets REST v4 client (`SheetsClient`, `ParseReleaseDate`).
   - [`internal/scraper/nyaa.go`](../internal/scraper/nyaa.go) — Rate-limited Nyaa resolver and atomic bidirectional `cache/nyaa.json` cache (`NyaaClient`).
   - [`internal/scraper/torrent.go`](../internal/scraper/torrent.go) — Pure-Go bencode decoder, SHA-1 `infoHash` computation, tracker extraction, CRC32 file matcher, and atomic `.torrent` fetcher/cache (`ParseTorrent`, `MatchCRC32`, `TorrentFetcher`).
-- **Planned (Slice 2.2):** One Pace RSS enrichment (`internal/scraper/rss.go`).
-- **Planned (Slice 2.3):** Subtitles `ffmpeg` converter (`internal/scraper/subtitles.go`), Kai gap-filler (`internal/scraper/kai.go`), scrape runner (`internal/scraper/runner.go`), and `onepace scrape` CLI wiring in `cmd/onepace/main.go`.
+- **Implemented (Slice 2.2):**
+  - [`internal/scraper/rss.go`](../internal/scraper/rss.go) — Stdlib `encoding/xml` One Pace RSS enrichment parser, index, and gracefully degrading HTTP client (`EpisodeCutKey`, `RSSIndex`, `NewRSSIndex`, `LookupByEpisode`, `LookupExtendedCut`, `ParseRSS`, `RSSClient`, `NewRSSClient`, `Fetch`).
+  - [`internal/scraper/testdata/rss_sample.xml`](../internal/scraper/testdata/rss_sample.xml) and [`internal/scraper/rss_test.go`](../internal/scraper/rss_test.go) — Fixture and unit tests covering regular/extended cuts, legacy items without `<dl>`, batch packs, malformed HTML/changelogs, and failure fallbacks.
+- **Planned (Slice 2.3):** Subtitles `ffmpeg` converter (`internal/scraper/subtitles.go`), Kai gap-filler (`internal/scraper/kai.go`), scrape runner integrating Sheets + RSS + Extended Cuts (`internal/scraper/runner.go`), and `onepace scrape` CLI wiring in `cmd/onepace/main.go`.
 
 ---
 
@@ -26,7 +28,7 @@ Source: [`internal/scraper/types.go`](../internal/scraper/types.go)
 | `DefaultNyaaBaseURL` | `https://nyaa.si` |
 | `DefaultRSSURL` | `https://onepace.net/en/releases/rss.xml` |
 
-`RSSItem` is defined here as the forward contract for Slice 2.2 (`internal/scraper/rss.go` is not yet implemented).
+`RSSItem` is populated by [`internal/scraper/rss.go`](../internal/scraper/rss.go) (Slice 2.2).
 
 ---
 
@@ -82,9 +84,28 @@ Source: [`internal/scraper/torrent.go`](../internal/scraper/torrent.go)
 
 ---
 
+## RSS Enrichment (Implemented)
+
+Source: [`internal/scraper/rss.go`](../internal/scraper/rss.go)
+
+- **XML parsing (`ParseRSS`):**
+  - Uses stdlib `encoding/xml` (zero external XML dependencies) handling live feed namespaces (`https://www.rssboard.org/rss-specification` default namespace and `http://xmlns.ezrss.it/0.1/` `torrent:` prefix).
+  - Extracts `torrent:infoHash` (normalized lowercase), `torrent:magnetURI` (deduplicated `tr=` trackers and `dn=` CRC32 fallback), `torrent:fileName` (strips trailing `.torrent` when falling back from a non-`.mkv` title), `<enclosure url="...">` (preferring `type="application/x-bittorrent"`), `<category>` (`cut/regular` / `cut/extended`, with title fallback for `extended cut`), `<link>`, and `<pubDate>` (`RFC1123Z`, `RFC1123`, `RFC822Z`, `RFC822`).
+  - Extracts CRC32 via `\[([0-9A-Fa-f]{8})\]` (uppercased) checking title, magnet `dn=`, then `torrent:fileName`.
+  - Parses `<description>` CDATA `<dl><dt>/<dd>` metadata (`Covered manga chapters`, `Covered anime episodes`, `Resolution`, `Subtitle tracks`, `Dubtitles`, `Audio tracks`), tolerates malformed HTML and `<details>` changelogs, and normalizes en-dash/em-dash (`–`/`—`) ranges to `-`.
+  - Marks multi-episode batch items (e.g., `01-24`) with `IsBatch = true` and excludes them from `ByEpisodeCut`.
+- **Indexing & lookup (`RSSIndex`, `NewRSSIndex`, `EpisodeCutKey`):**
+  - Indexes items in `Items`, `ByInfoHash` (lowercase), `ByCRC32` (uppercase), and `ByEpisodeCut` (`{Arc, Episode, Cut}` with normalized lowercase arc).
+  - `LookupByEpisode(infoHash, crc32)` checks `ByInfoHash` first, then `ByCRC32`.
+  - `LookupExtendedCut(arcTitle, episodeNum)` looks up the matching `Cut: "extended"` entry for pairing with Sheets episodes.
+- **Fetching & graceful degradation (`RSSClient`, `NewRSSClient`, `Fetch`):**
+  - Defaults to `DefaultRSSURL` and a `15s` HTTP timeout; caps response bodies at `8 MiB`.
+  - On HTTP error, timeout, non-200 status, oversized body, or invalid XML, logs a structured `slog.Warn` and returns an empty non-nil `*RSSIndex` (never fails the scrape).
+
+---
+
 ## Planned Pipeline Stages (Not Yet Implemented)
 
-- **RSS Enrichment (Slice 2.2 — `internal/scraper/rss.go`):** Fetch and parse `https://onepace.net/en/releases/rss.xml` using stdlib `encoding/xml` to extract resolution, audio/subtitle tracks, dubtitles, manga chapters, anime episodes, `cut` (`regular` / `extended`), CRC32, `infoHash`, trackers, and direct `.torrent` URLs; gracefully degrade on HTTP/XML errors.
 - **Subtitles Converter (Slice 2.3 — `internal/scraper/subtitles.go`):** Convert `.ass` subtitles to `.srt` via `ffmpeg`, strip `{...}` ASS tags, map legacy language names, emit relative `static/<id>_<lang>.srt` paths, deduplicate languages, and remove stale `.srt` files.
 - **Kai Gap-Filler (Slice 2.3 — `internal/scraper/kai.go`):** Port anime range parsing (`Episode of ...` specials and movie skip rules) and fill uncovered episodes from `config/kai.json` with `source: "kai"`.
 - **Scrape Runner & CLI Wiring (Slice 2.3 — `internal/scraper/runner.go`, `cmd/onepace/main.go`):** Orchestrate Sheets + optional RSS + torrent matching + extended cuts + subtitles + Kai, validate invariants, atomically write `data/index.json` and `meta/series/onepace.json`, and wire `onepace scrape` to env vars (`GOOGLE_API_KEY`, `SUBTITLES_DIR`, `RSS_URL`, `RSS_ENABLED`, `DATA_DIR`).

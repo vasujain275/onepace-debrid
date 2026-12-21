@@ -1,0 +1,343 @@
+package scraper
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func loadSampleRSS(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile("testdata/rss_sample.xml")
+	if err != nil {
+		t.Fatalf("read testdata/rss_sample.xml: %v", err)
+	}
+	return data
+}
+
+func TestRSSParseSample(t *testing.T) {
+	idx, err := ParseRSS(loadSampleRSS(t))
+	if err != nil {
+		t.Fatalf("ParseRSS() unexpected error: %v", err)
+	}
+	if len(idx.Items) != 6 {
+		t.Fatalf("len(idx.Items) = %d, want 6", len(idx.Items))
+	}
+
+	// 1. Regular episode with full <dl> metadata.
+	reg := idx.Items[0]
+	wantDate := time.Date(2026, time.December, 20, 22, 0, 0, 0, time.UTC)
+	if !reg.PubDate.Equal(wantDate) {
+		t.Errorf("reg.PubDate = %v, want %v", reg.PubDate, wantDate)
+	}
+	if reg.InfoHash != "0123456789abcdef0123456789abcdef01234567" {
+		t.Errorf("reg.InfoHash = %q, want lowercase hash", reg.InfoHash)
+	}
+	if reg.CRC32 != "A2AF36C9" {
+		t.Errorf("reg.CRC32 = %q, want A2AF36C9", reg.CRC32)
+	}
+	if reg.Cut != "regular" {
+		t.Errorf("reg.Cut = %q, want regular", reg.Cut)
+	}
+	if reg.FileName != "[One Pace][1097-1098] Egghead 23 [1080p][A2AF36C9].mkv" {
+		t.Errorf("reg.FileName = %q", reg.FileName)
+	}
+	if reg.TorrentURL != "https://onepace.net/torrents/0123456789abcdef0123456789abcdef01234567.torrent" {
+		t.Errorf("reg.TorrentURL = %q", reg.TorrentURL)
+	}
+	if reg.ArcTitle != "Egghead" || reg.EpisodeNumber != 23 || reg.IsBatch {
+		t.Errorf("reg arc/ep/batch = (%q, %d, %v), want (Egghead, 23, false)", reg.ArcTitle, reg.EpisodeNumber, reg.IsBatch)
+	}
+	if reg.MangaChapters != "1097-1098" {
+		t.Errorf("reg.MangaChapters = %q, want 1097-1098", reg.MangaChapters)
+	}
+	if reg.AnimeEpisodes != "1130-1131" {
+		t.Errorf("reg.AnimeEpisodes = %q, want 1130-1131", reg.AnimeEpisodes)
+	}
+	if reg.Resolution != "1080p" {
+		t.Errorf("reg.Resolution = %q, want 1080p", reg.Resolution)
+	}
+	if !reflect.DeepEqual(reg.SubtitleTracks, []string{"de", "en", "fr"}) {
+		t.Errorf("reg.SubtitleTracks = %v, want [de en fr]", reg.SubtitleTracks)
+	}
+	if !reflect.DeepEqual(reg.Dubtitles, []string{"en"}) {
+		t.Errorf("reg.Dubtitles = %v, want [en]", reg.Dubtitles)
+	}
+	if !reflect.DeepEqual(reg.AudioTracks, []string{"en", "ja"}) {
+		t.Errorf("reg.AudioTracks = %v, want [en ja]", reg.AudioTracks)
+	}
+	wantTrackers := []string{
+		"udp://tracker.opentrackr.org:1337/announce",
+		"http://nyaa.tracker.wf:7777/announce",
+	}
+	if !reflect.DeepEqual(reg.Trackers, wantTrackers) {
+		t.Errorf("reg.Trackers = %v, want %v", reg.Trackers, wantTrackers)
+	}
+
+	// 2. Extended cut episode with Changelog <details>.
+	ext := idx.Items[1]
+	if ext.Cut != "extended" || ext.CRC32 != "8CDE785C" {
+		t.Errorf("ext cut/crc = (%q, %q), want (extended, 8CDE785C)", ext.Cut, ext.CRC32)
+	}
+	if ext.ArcTitle != "Egghead" || ext.EpisodeNumber != 23 || ext.IsBatch {
+		t.Errorf("ext arc/ep/batch = (%q, %d, %v), want (Egghead, 23, false)", ext.ArcTitle, ext.EpisodeNumber, ext.IsBatch)
+	}
+	if ext.AnimeEpisodes != "1130-1132" {
+		t.Errorf("ext.AnimeEpisodes = %q, want 1130-1132 (em-dash normalized)", ext.AnimeEpisodes)
+	}
+
+	// 3. Older item without <dl> metadata; CRC32 from dn=, filename stripped of .torrent.
+	old := idx.Items[2]
+	if old.CRC32 != "CAFEBABE" {
+		t.Errorf("old.CRC32 = %q, want CAFEBABE (from magnet dn=)", old.CRC32)
+	}
+	if old.FileName != "[One Pace][1-2] Romance Dawn 01 [720p][deadbeef].mkv" {
+		t.Errorf("old.FileName = %q, want .torrent stripped", old.FileName)
+	}
+	if old.Resolution != "" || len(old.AudioTracks) != 0 {
+		t.Errorf("old metadata expected empty, got res=%q audio=%v", old.Resolution, old.AudioTracks)
+	}
+
+	// 4. Multi-episode batch pack excluded from ByEpisodeCut.
+	batch := idx.Items[3]
+	if !batch.IsBatch {
+		t.Errorf("batch.IsBatch = false, want true")
+	}
+	if batch.EpisodeNumber != 0 {
+		t.Errorf("batch.EpisodeNumber = %d, want 0", batch.EpisodeNumber)
+	}
+	for k, v := range idx.ByEpisodeCut {
+		if v.InfoHash == batch.InfoHash {
+			t.Errorf("batch item unexpectedly indexed in ByEpisodeCut under key %+v", k)
+		}
+	}
+
+	// 5. Missing <enclosure>, extended cut inferred from title, invalid pubDate -> zero time.
+	noEnc := idx.Items[4]
+	if noEnc.TorrentURL != "" {
+		t.Errorf("noEnc.TorrentURL = %q, want empty", noEnc.TorrentURL)
+	}
+	if noEnc.Cut != "extended" {
+		t.Errorf("noEnc.Cut = %q, want extended", noEnc.Cut)
+	}
+	if !noEnc.PubDate.IsZero() {
+		t.Errorf("noEnc.PubDate = %v, want zero time", noEnc.PubDate)
+	}
+
+	// 6. Malformed HTML inside CDATA must not fail parse.
+	badHTML := idx.Items[5]
+	if !reflect.DeepEqual(badHTML.AudioTracks, []string{"ja", "en"}) {
+		t.Errorf("badHTML.AudioTracks = %v, want [ja en]", badHTML.AudioTracks)
+	}
+	if badHTML.PubDate.IsZero() {
+		t.Errorf("badHTML.PubDate unexpectedly zero for RFC822 date")
+	}
+}
+
+func TestRSSLookups(t *testing.T) {
+	idx, err := ParseRSS(loadSampleRSS(t))
+	if err != nil {
+		t.Fatalf("ParseRSS() unexpected error: %v", err)
+	}
+
+	t.Run("LookupByEpisode", func(t *testing.T) {
+		tests := []struct {
+			name     string
+			idx      *RSSIndex
+			infoHash string
+			crc32    string
+			wantOK   bool
+			wantCRC  string
+		}{
+			{
+				name:     "match by uppercase infoHash",
+				idx:      idx,
+				infoHash: "0123456789ABCDEF0123456789ABCDEF01234567",
+				crc32:    "8CDE785C", // differs to confirm infoHash takes priority
+				wantOK:   true,
+				wantCRC:  "A2AF36C9",
+			},
+			{
+				name:    "fallback to lowercase crc32",
+				idx:     idx,
+				crc32:   "8cde785c",
+				wantOK:  true,
+				wantCRC: "8CDE785C",
+			},
+			{
+				name:     "no match",
+				idx:      idx,
+				infoHash: "ffffffffffffffffffffffffffffffffffffffff",
+				crc32:    "00000000",
+				wantOK:   false,
+			},
+			{
+				name:   "nil index",
+				idx:    nil,
+				crc32:  "A2AF36C9",
+				wantOK: false,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := tc.idx.LookupByEpisode(tc.infoHash, tc.crc32)
+				if ok != tc.wantOK {
+					t.Fatalf("LookupByEpisode() ok = %v, want %v", ok, tc.wantOK)
+				}
+				if ok && got.CRC32 != tc.wantCRC {
+					t.Errorf("LookupByEpisode() CRC32 = %q, want %q", got.CRC32, tc.wantCRC)
+				}
+			})
+		}
+	})
+
+	t.Run("LookupExtendedCut", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			idx     *RSSIndex
+			arc     string
+			episode int
+			wantOK  bool
+			wantCRC string
+		}{
+			{
+				name:    "normalized arc match",
+				idx:     idx,
+				arc:     "  EggHead ",
+				episode: 23,
+				wantOK:  true,
+				wantCRC: "8CDE785C",
+			},
+			{
+				name:    "title-inferred extended cut",
+				idx:     idx,
+				arc:     "Wano",
+				episode: 5,
+				wantOK:  true,
+				wantCRC: "5555BBBB",
+			},
+			{
+				name:    "regular-only episode not returned",
+				idx:     idx,
+				arc:     "Romance Dawn",
+				episode: 1,
+				wantOK:  false,
+			},
+			{
+				name:    "batch arc excluded",
+				idx:     idx,
+				arc:     "Skypiea",
+				episode: 1,
+				wantOK:  false,
+			},
+			{
+				name:    "nil index",
+				idx:     nil,
+				arc:     "Egghead",
+				episode: 23,
+				wantOK:  false,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := tc.idx.LookupExtendedCut(tc.arc, tc.episode)
+				if ok != tc.wantOK {
+					t.Fatalf("LookupExtendedCut() ok = %v, want %v", ok, tc.wantOK)
+				}
+				if ok && got.CRC32 != tc.wantCRC {
+					t.Errorf("LookupExtendedCut() CRC32 = %q, want %q", got.CRC32, tc.wantCRC)
+				}
+			})
+		}
+	})
+}
+
+func TestRSSClientFetch(t *testing.T) {
+	sample := loadSampleRSS(t)
+
+	newTestLogger := func(buf *bytes.Buffer) *slog.Logger {
+		return slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	}
+
+	t.Run("200 OK parses and indexes", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/rss+xml")
+			_, _ = w.Write(sample)
+		}))
+		defer srv.Close()
+
+		var logBuf bytes.Buffer
+		client := NewRSSClient(srv.URL, newTestLogger(&logBuf))
+		idx := client.Fetch(context.Background())
+
+		if idx == nil {
+			t.Fatal("Fetch() returned nil")
+		}
+		if len(idx.Items) != 6 {
+			t.Fatalf("len(idx.Items) = %d, want 6", len(idx.Items))
+		}
+		if logBuf.Len() != 0 {
+			t.Errorf("unexpected warning logs: %s", logBuf.String())
+		}
+	})
+
+	t.Run("HTTP 500 degrades gracefully", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		var logBuf bytes.Buffer
+		client := NewRSSClient(srv.URL, newTestLogger(&logBuf))
+		idx := client.Fetch(context.Background())
+
+		assertEmptyIndexAndWarn(t, idx, logBuf.String())
+	})
+
+	t.Run("invalid XML degrades gracefully", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("<rss><channel><item></rss>"))
+		}))
+		defer srv.Close()
+
+		var logBuf bytes.Buffer
+		client := NewRSSClient(srv.URL, newTestLogger(&logBuf))
+		idx := client.Fetch(context.Background())
+
+		assertEmptyIndexAndWarn(t, idx, logBuf.String())
+	})
+
+	t.Run("unreachable URL degrades gracefully", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		url := srv.URL
+		srv.Close()
+
+		var logBuf bytes.Buffer
+		client := NewRSSClient(url, newTestLogger(&logBuf))
+		idx := client.Fetch(context.Background())
+
+		assertEmptyIndexAndWarn(t, idx, logBuf.String())
+	})
+}
+
+func assertEmptyIndexAndWarn(t *testing.T, idx *RSSIndex, logs string) {
+	t.Helper()
+	if idx == nil {
+		t.Fatal("Fetch() returned nil index")
+	}
+	if len(idx.Items) != 0 || idx.ByInfoHash == nil || idx.ByCRC32 == nil || idx.ByEpisodeCut == nil {
+		t.Fatalf("expected non-nil empty index, got %+v", idx)
+	}
+	if !strings.Contains(logs, "rss enrichment unavailable; continuing without RSS") {
+		t.Errorf("expected warning log, got %q", logs)
+	}
+}
