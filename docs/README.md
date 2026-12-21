@@ -8,7 +8,8 @@ Real-device Stremio (Desktop/Android/Web/iOS) and Nuvio playback remain manual c
 
 ## Index
 
-- [../README.md](../README.md) — User-facing overview, Stremio/Nuvio install (with double-config warning), Docker self-hosting, scraping, and credits.
+- [../README.md](../README.md) — User-facing overview, credits, hosted instance install, screenshots, and doc links.
+- [SELF-HOSTING.md](./SELF-HOSTING.md) — Docker/GHCR self-hosting, Docker Compose, catalog mounts, and `VERSION`-based releases.
 - [PLAN.md](./PLAN.md) — Master implementation plan, shared contracts, orchestration protocol, and slice tracker (11/11 `[x]`).
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Locked-in architectural decisions, request lifecycle, route table, and component status.
 - [SECURITY.md](./SECURITY.md) — Token wire format, `CONFIG_SECRET`, `ADDON_PASSWORD` (strict base64 HMAC), TorBox CDN `?token=` live finding, redaction, and HTTP/container controls.
