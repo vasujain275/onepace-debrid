@@ -130,6 +130,15 @@ docker compose up -d --build
 - **[`.github/workflows/scrape.yml`](../.github/workflows/scrape.yml)** (`permissions: contents: read, deployments: write`): runs every 6 hours (`0 */6 * * *`) and on `workflow_dispatch`. Checks out `one-pace/one-pace-public-subtitles` with `persist-credentials: false`, sets up Go `1.26` and FFmpeg, caches `cache/`, runs `go run ./cmd/onepace scrape` using `secrets.GOOGLE_API_KEY`, assembles `dist-pages/` (requiring `version.json`, `data/index.json`, `meta/series/onepace.json`, plus `catalog/`, optional `static/`, and `cf-pages/{_headers,index.html}`), deploys via Cloudflare Pages Direct Upload (`cloudflare/wrangler-action@v3`) when `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are set (otherwise logs a notice), and optionally triggers `POST $RELOAD_URL` passing `Authorization: Bearer $ADMIN_RELOAD_TOKEN` via `stdin` (`curl -H @-`).
 - **[`.github/workflows/release-version.yml`](../.github/workflows/release-version.yml)** (`permissions: contents: write, packages: write`): runs on push to `main` touching [`VERSION`](../VERSION) (currently `v0.2.0`) and on `workflow_dispatch`. Validates `VERSION` matches `HEAD:VERSION` and semver format, builds and pushes multi-arch (`linux/amd64,linux/arm64`) `ghcr.io/<owner>/<repo>:<version>` with `VERSION` build-arg, creates/verifies the annotated git tag, publishes a GitHub Release, and promotes `:latest` for stable `vX.Y.Z` releases matching `main`.
 
+### Secrets
+
+For `scrape.yml` setup, see [SELF-HOSTING.md](./SELF-HOSTING.md#setting-up-your-own-scraper--cloudflare-pages-feed):
+
+- **`GOOGLE_API_KEY`**: Enable Google Sheets API, then **APIs & Services → Credentials → `+ Create Credentials` → `API key`** (skip/cancel the "Which API / User data / Application data" wizard), restricted to Google Sheets API.
+- **`CLOUDFLARE_API_TOKEN`**: Profile → **API Tokens → Create Token → Start from scratch → Start with an Account policy** → **`Developer Platform → Cloudflare Pages → Edit`** (add User policy `User Details → Read` only on Wrangler code `10000`).
+- **`CLOUDFLARE_ACCOUNT_ID`**: Dashboard → **Workers & Pages → Account Details**.
+- **`RELOAD_URL` + `ADMIN_RELOAD_TOKEN`** *(optional)*: Instant `POST /admin/reload` webhook after deploy.
+
 ## Reverse-Proxy HTTPS Checklist
 
 - Terminate TLS at your reverse proxy (Caddy/Nginx/Cloudflare/Fly) and set `PUBLIC_URL` (e.g. `https://onepace.example.com`) so subtitle URLs always use the canonical origin.

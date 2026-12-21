@@ -53,6 +53,39 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 To run without the remote feed, set `REMOTE_DATA_URL=""`, generate `data/index.json` and `meta/series/onepace.json` once via `onepace scrape` (requires `GOOGLE_API_KEY`; see [DATA-PIPELINE.md](./DATA-PIPELINE.md)), and mount `data/`, `meta/`, `catalog/`, and `static/` read-only into `/app/` (commented `:ro` mounts are included in `docker-compose.yaml`).
 
+## Setting Up Your Own Scraper & Cloudflare Pages Feed
+
+Most self-hosters can use the public `REMOTE_DATA_URL` feed above with zero extra tokens. If you fork this repo to run your own [`.github/workflows/scrape.yml`](../.github/workflows/scrape.yml) and Cloudflare Pages feed, add these repository secrets (**Settings → Secrets and variables → Actions**):
+
+<details>
+<summary>Step-by-step token & secret setup (Google Cloud + Cloudflare UI)</summary>
+
+1. **`GOOGLE_API_KEY`** *(GitHub Actions secret — scraper only)*
+   - In Google Cloud Console, enable **Google Sheets API**.
+   - Go to **APIs & Services → Credentials → `+ Create Credentials` → `API key`**.
+   - **Skip/cancel** any "Which API / User data / Application data" wizard — that only creates OAuth clients or service accounts, not API keys.
+   - Open the new key and restrict it to **Google Sheets API**.
+
+2. **`CLOUDFLARE_ACCOUNT_ID`** *(GitHub Actions secret)*
+   - Cloudflare Dashboard → **Workers & Pages** → **Account Details** → copy **Account ID**.
+
+3. **`CLOUDFLARE_API_TOKEN`** *(GitHub Actions secret — new Policies UI)*
+   - Profile icon → **API Tokens** → **Create Token** → **Start from scratch → Start with an Account policy**.
+   - Select your account, search **`Pages`** (under **Developer Platform**), and pick **`Cloudflare Pages → Edit`**.
+   - Click **Continue to summary → Create Token** and copy the token.
+   - *Troubleshooting:* only add a User policy **`User Details → Read`** if Wrangler fails with auth code `10000`.
+
+4. **`CONFIG_SECRET`** *(optional server `.env` secret)*
+   - Run `openssl rand -base64 32` to enable AES-256-GCM `v1e.` config tokens.
+
+5. **`ADDON_PASSWORD`** *(optional server `.env` secret)*
+   - Any passphrase; gates `/configure` generation and HMAC-SHA256-signs all `/c/{token}/*` URLs.
+
+6. **`RELOAD_URL` + `ADMIN_RELOAD_TOKEN`** *(optional GitHub Actions secrets for instant reload)*
+   - Set `ADMIN_RELOAD_TOKEN` to the same random Bearer token in both your server `.env` and GitHub Actions secrets, and set `RELOAD_URL` to `https://<your-host>/admin/reload` so `scrape.yml` triggers an immediate reload after publishing.
+
+</details>
+
 ## Releases & Versioning
 
 The release version lives in [`VERSION`](../VERSION) (currently `v0.2.0`). Bumping `VERSION` on `main` triggers [`.github/workflows/release-version.yml`](../.github/workflows/release-version.yml), which:
