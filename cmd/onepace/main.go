@@ -1,11 +1,18 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
 
 	"github.com/joho/godotenv"
+	"github.com/vasujain275/onepace-debrid/internal/env"
+	"github.com/vasujain275/onepace-debrid/internal/logging"
+	"github.com/vasujain275/onepace-debrid/internal/scraper"
 )
 
 var version = "dev"
@@ -23,7 +30,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	// ponytail: serve and scrape stubs are replaced in Slices 2.3 and 4.1.
+	// ponytail: serve stub is replaced in Slice 4.1.
 	switch os.Args[1] {
 	case "version":
 		fmt.Printf("onepace %s\n", version)
@@ -31,10 +38,43 @@ func main() {
 		fmt.Fprintln(os.Stderr, "onepace serve: not yet implemented (pending Slice 4.1)")
 		os.Exit(1)
 	case "scrape":
-		fmt.Fprintln(os.Stderr, "onepace scrape: not yet implemented (pending Slice 2.3)")
-		os.Exit(1)
+		if err := runScrape(); err != nil {
+			fmt.Fprintf(os.Stderr, "onepace scrape: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		fmt.Fprintf(os.Stderr, "onepace: unknown command %q\n%s\n", os.Args[1], usage)
 		os.Exit(1)
 	}
+}
+
+func runScrape() error {
+	apiKey, err := env.RequireString("GOOGLE_API_KEY")
+	if err != nil {
+		return err
+	}
+
+	dataDir := env.GetString("DATA_DIR", ".")
+	subtitlesDir := env.GetString("SUBTITLES_DIR", "./scripts/subtitles/main/Release/Final Subs")
+	rssURL := env.GetString("RSS_URL", scraper.DefaultRSSURL)
+	rssEnabled := env.GetBool("RSS_ENABLED", true)
+	logLevel := env.GetString("LOG_LEVEL", "info")
+	logFormat := env.GetString("LOG_FORMAT", "json")
+	logger := logging.New(logLevel, logFormat, os.Stderr)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	_, err = scraper.Run(ctx, scraper.ScrapeOptions{
+		DataDir:      dataDir,
+		CacheDir:     filepath.Join(dataDir, "cache"),
+		SubtitlesDir: subtitlesDir,
+		ArcsPath:     filepath.Join("config", "arcs.json"),
+		KaiPath:      filepath.Join("config", "kai.json"),
+		RSSEnabled:   rssEnabled,
+		RSSURL:       rssURL,
+		APIKey:       apiKey,
+		Logger:       logger,
+	})
+	return err
 }

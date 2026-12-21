@@ -1,0 +1,576 @@
+package scraper
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/vasujain275/onepace-debrid/internal/catalog"
+)
+
+const catalogSchemaVersion = 1
+
+// EpisodeSource fetches One Pace episode rows from Google Sheets.
+type EpisodeSource interface {
+	FetchEpisodes(ctx context.Context) ([]SheetEpisode, error)
+}
+
+// NyaaResolver resolves Nyaa URLs and infohashes into Nyaa IDs and download URLs.
+type NyaaResolver interface {
+	ResolveURL(ctx context.Context, rawURL string) (string, string, error)
+	LookupIDByHash(ctx context.Context, infoHash string) (string, error)
+	DownloadURL(nyaaID string) string
+}
+
+// TorrentStore fetches and caches parsed .torrent metadata.
+type TorrentStore interface {
+	Fetch(ctx context.Context, infoHash string, downloadURLs ...string) (*TorrentInfo, error)
+}
+
+// RSSSource fetches the One Pace RSS enrichment index.
+type RSSSource interface {
+	Fetch(ctx context.Context) *RSSIndex
+}
+
+// SubtitleSource converts ASS subtitles for an episode into SRT references.
+type SubtitleSource interface {
+	ConvertEpisode(ctx context.Context, arcTitle string, episodeNum int, videoID string) ([]catalog.SubtitleRef, error)
+}
+
+// ScrapeOptions configures a full catalog scrape run.
+type ScrapeOptions struct {
+	DataDir      string
+	CacheDir     string
+	SubtitlesDir string
+	ArcsPath     string
+	KaiPath      string
+	RSSEnabled   bool
+	RSSURL       string
+	APIKey       string
+	Logger       *slog.Logger
+	Now          func() time.Time
+
+	Sheets    EpisodeSource
+	Nyaa      NyaaResolver
+	Torrents  TorrentStore
+	RSS       RSSSource
+	Subtitles SubtitleSource
+}
+
+// ScrapeSummary reports counts and non-fatal warnings from a scrape run.
+type ScrapeSummary struct {
+	Episodes         int      `json:"episodes"`
+	OnePaceEpisodes  int      `json:"onePaceEpisodes"`
+	KaiEpisodes      int      `json:"kaiEpisodes"`
+	ExtendedVariants int      `json:"extendedVariants"`
+	RemovedSubtitles int      `json:"removedSubtitles"`
+	RSSEnriched      int      `json:"rssEnriched"`
+	GeneratedAt      string   `json:"generatedAt"`
+	Warnings         []string `json:"warnings,omitempty"`
+}
+
+// Run executes the end-to-end One Pace catalog scrape, writing data/index.json
+// and meta/series/onepace.json atomically and pruning stale subtitle files.
+func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	dataDir := opts.DataDir
+	if dataDir == "" {
+		dataDir = "."
+	}
+	cacheDir := opts.CacheDir
+	if cacheDir == "" {
+		cacheDir = filepath.Join(dataDir, "cache")
+	}
+	subtitlesDir := opts.SubtitlesDir
+	if subtitlesDir == "" {
+		subtitlesDir = filepath.Join(dataDir, "scripts", "subtitles", "main", "Release", "Final Subs")
+	}
+	arcsPath := opts.ArcsPath
+	if arcsPath == "" {
+		arcsPath = filepath.Join("config", "arcs.json")
+	}
+	kaiPath := opts.KaiPath
+	if kaiPath == "" {
+		kaiPath = filepath.Join("config", "kai.json")
+	}
+	rssURL := opts.RSSURL
+	if strings.TrimSpace(rssURL) == "" {
+		rssURL = DefaultRSSURL
+	}
+	staticDir := filepath.Join(dataDir, "static")
+
+	arcOrder, prefixes, err := parseArcOrder(arcsPath)
+	if err != nil {
+		return nil, err
+	}
+	seasonByArc := make(map[string]int, len(arcOrder))
+	for i, arc := range arcOrder {
+		seasonByArc[arc] = i + 1
+	}
+
+	kai, err := LoadKaiDataset(kaiPath)
+	if err != nil {
+		return nil, err
+	}
+
+	sheets := opts.Sheets
+	if sheets == nil {
+		sheets = NewSheetsClient(opts.APIKey)
+	}
+	nyaa := opts.Nyaa
+	if nyaa == nil {
+		nyaa = NewNyaaClient(cacheDir)
+	}
+	torrents := opts.Torrents
+	if torrents == nil {
+		torrents = NewTorrentFetcher(cacheDir)
+	}
+	rss := opts.RSS
+	if rss == nil && opts.RSSEnabled {
+		rss = NewRSSClient(rssURL, logger)
+	}
+	subtitles := opts.Subtitles
+	if subtitles == nil {
+		subtitles = NewSubtitleConverter(subtitlesDir, staticDir)
+	}
+
+	sheetEps, err := sheets.FetchEpisodes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("fetch episodes: %w", err)
+	}
+
+	rssIdx := NewRSSIndex()
+	if opts.RSSEnabled && rss != nil {
+		if fetched := rss.Fetch(ctx); fetched != nil {
+			rssIdx = fetched
+		}
+	}
+
+	generatedAt := nowFn().UTC().Format(time.RFC3339)
+	summary := &ScrapeSummary{GeneratedAt: generatedAt}
+	warn := func(msg string, args ...any) {
+		summary.Warnings = append(summary.Warnings, msg)
+		logger.Warn(msg, args...)
+	}
+
+	episodes := make(map[string]catalog.EpisodeEntry, len(sheetEps))
+	videos := make([]catalog.Video, 0, len(sheetEps))
+	seenIDs := make(map[string]bool, len(sheetEps))
+	coveredAnime := make(map[int]bool)
+	maxEpBySeason := make(map[int]int, len(arcOrder))
+	keepPaths := make(map[string]bool)
+
+	for _, ep := range sheetEps {
+		prefix, ok := prefixes[ep.Arc]
+		if !ok {
+			return nil, fmt.Errorf("unknown arc %q for episode %d", ep.Arc, ep.Number)
+		}
+		season := seasonByArc[ep.Arc]
+		id := fmt.Sprintf("%s_%d", prefix, ep.Number)
+		if seenIDs[id] {
+			return nil, fmt.Errorf("duplicate episode id %q", id)
+		}
+		seenIDs[id] = true
+
+		nyaaID, infoHash, err := nyaa.ResolveURL(ctx, ep.Download.NyaaURL)
+		if err != nil {
+			return nil, fmt.Errorf("resolve nyaa url for %s: %w", id, err)
+		}
+		infoHash = strings.ToLower(strings.TrimSpace(infoHash))
+		regCRC := strings.ToUpper(strings.TrimSpace(ep.Download.CRC32))
+
+		rssItem, hasRSS := rssIdx.LookupByEpisode(infoHash, regCRC)
+
+		var downloadURLs []string
+		if u := strings.TrimSpace(rssItem.TorrentURL); u != "" {
+			downloadURLs = append(downloadURLs, u)
+		}
+		if dl := strings.TrimSpace(nyaa.DownloadURL(nyaaID)); dl != "" {
+			downloadURLs = append(downloadURLs, dl)
+		}
+
+		torrentInfo, err := torrents.Fetch(ctx, infoHash, downloadURLs...)
+		if err != nil {
+			return nil, fmt.Errorf("fetch torrent for %s (%s): %w", id, infoHash, err)
+		}
+
+		fileIdx, fileName, fileSize, matched := MatchCRC32(torrentInfo, regCRC)
+		if !matched {
+			warn("crc32 not found in torrent; skipping episode",
+				"id", id, "arc", ep.Arc, "episode", ep.Number, "crc32", regCRC, "infoHash", infoHash)
+			continue
+		}
+
+		subs, err := subtitles.ConvertEpisode(ctx, ep.Arc, ep.Number, id)
+		if err != nil {
+			warn("subtitle conversion failed; continuing without subtitles",
+				"id", id, "arc", ep.Arc, "episode", ep.Number, "error", err)
+			subs = nil
+		}
+		for _, s := range subs {
+			keepPaths[s.Path] = true
+		}
+
+		variant := catalog.StreamVariant{
+			Variant:   "regular",
+			Source:    "onepace",
+			InfoHash:  infoHash,
+			FileIdx:   fileIdx,
+			FileName:  fileName,
+			CRC32:     regCRC,
+			FileSize:  fileSize,
+			Trackers:  mergeTrackers(torrentInfo.Trackers, rssItem.Trackers),
+			Subtitles: subs,
+		}
+		if hasRSS {
+			variant.Resolution = rssItem.Resolution
+			variant.AudioTracks = rssItem.AudioTracks
+			variant.SubtitleTracks = rssItem.SubtitleTracks
+			variant.Dubtitles = rssItem.Dubtitles
+			summary.RSSEnriched++
+		}
+
+		variants := []catalog.StreamVariant{variant}
+
+		if extItem, hasExt := rssIdx.LookupExtendedCut(ep.Arc, ep.Number); hasExt {
+			extHash := strings.ToLower(strings.TrimSpace(extItem.InfoHash))
+			extCRC := strings.ToUpper(strings.TrimSpace(extItem.CRC32))
+			if extHash != "" && (extHash != infoHash || (extCRC != "" && extCRC != regCRC)) {
+				extTorrent, extErr := fetchExtendedTorrent(ctx, extHash, extItem.TorrentURL, nyaa, torrents)
+				if extErr != nil {
+					warn("extended cut fetch failed; keeping regular variant",
+						"id", id, "extInfoHash", extHash, "error", extErr)
+				} else {
+					extIdx, extFileName, extFileSize, extMatched := matchExtendedFile(extTorrent, extCRC)
+					if !extMatched {
+						warn("extended cut torrent had no matching file; keeping regular variant",
+							"id", id, "extInfoHash", extHash, "extCRC32", extCRC)
+					} else {
+						variants = append(variants, catalog.StreamVariant{
+							Variant:        "extended",
+							Source:         "onepace",
+							InfoHash:       extHash,
+							FileIdx:        extIdx,
+							FileName:       extFileName,
+							CRC32:          extCRC,
+							FileSize:       extFileSize,
+							Resolution:     extItem.Resolution,
+							AudioTracks:    extItem.AudioTracks,
+							SubtitleTracks: extItem.SubtitleTracks,
+							Dubtitles:      extItem.Dubtitles,
+							Trackers:       mergeTrackers(extTorrent.Trackers, extItem.Trackers),
+							Subtitles:      subs,
+						})
+						summary.ExtendedVariants++
+					}
+				}
+			}
+		}
+
+		if ep.AnimeEpisodes != "" {
+			nums, parseErr := GetCoveredAnimeEpisodes(ep.AnimeEpisodes)
+			if parseErr != nil {
+				warn("failed to parse covered anime episodes",
+					"id", id, "animeEpisodes", ep.AnimeEpisodes, "error", parseErr)
+			} else {
+				for _, n := range nums {
+					coveredAnime[n] = true
+				}
+			}
+		}
+
+		animeEpisodes := ep.AnimeEpisodes
+		if animeEpisodes == "" && hasRSS {
+			animeEpisodes = rssItem.AnimeEpisodes
+		}
+		var mangaChapters string
+		if hasRSS {
+			mangaChapters = rssItem.MangaChapters
+		}
+
+		var released string
+		if !ep.ReleaseDate.IsZero() {
+			released = ep.ReleaseDate.UTC().Format(time.RFC3339)
+		}
+
+		episodes[id] = catalog.EpisodeEntry{
+			ID:            id,
+			Season:        season,
+			Episode:       ep.Number,
+			Arc:           ep.Arc,
+			Title:         ep.Title,
+			AnimeEpisodes: animeEpisodes,
+			MangaChapters: mangaChapters,
+			Variants:      variants,
+		}
+		videos = append(videos, catalog.Video{
+			Season:   season,
+			Episode:  ep.Number,
+			ID:       id,
+			Title:    ep.Title,
+			Overview: ep.Overview,
+			Released: released,
+		})
+		if ep.Number > maxEpBySeason[season] {
+			maxEpBySeason[season] = ep.Number
+		}
+		summary.OnePaceEpisodes++
+	}
+
+	kaiHash := strings.ToLower(strings.TrimSpace(kai.InfoHash))
+	for i, ke := range kai.Episodes {
+		if ke.AnimeEpisodes == "" {
+			continue
+		}
+		nums, parseErr := GetCoveredAnimeEpisodes(ke.AnimeEpisodes)
+		if parseErr != nil {
+			warn("failed to parse kai covered anime episodes",
+				"kaiIndex", i, "arc", ke.Arc, "animeEpisodes", ke.AnimeEpisodes, "error", parseErr)
+			continue
+		}
+		if len(nums) == 0 || allCovered(nums, coveredAnime) {
+			continue
+		}
+
+		prefix, ok := prefixes[ke.Arc]
+		if !ok {
+			return nil, fmt.Errorf("unknown kai arc %q at index %d", ke.Arc, i)
+		}
+		season := seasonByArc[ke.Arc]
+		maxEpBySeason[season]++
+		epNum := maxEpBySeason[season]
+		id := fmt.Sprintf("%s_%d", prefix, epNum)
+		if _, exists := episodes[id]; exists {
+			return nil, fmt.Errorf("duplicate episode id %q", id)
+		}
+
+		fileIdx := i
+		episodes[id] = catalog.EpisodeEntry{
+			ID:            id,
+			Season:        season,
+			Episode:       epNum,
+			Arc:           ke.Arc,
+			Title:         ke.Title,
+			AnimeEpisodes: ke.AnimeEpisodes,
+			Variants: []catalog.StreamVariant{
+				{
+					Variant:  "regular",
+					Source:   "kai",
+					InfoHash: kaiHash,
+					FileIdx:  &fileIdx,
+				},
+			},
+		}
+		videos = append(videos, catalog.Video{
+			Season:   season,
+			Episode:  epNum,
+			ID:       id,
+			Title:    ke.Title,
+			Released: ke.Released,
+		})
+		summary.KaiEpisodes++
+	}
+
+	sort.Slice(videos, func(i, j int) bool {
+		if videos[i].Season != videos[j].Season {
+			return videos[i].Season < videos[j].Season
+		}
+		return videos[i].Episode < videos[j].Episode
+	})
+	summary.Episodes = len(videos)
+
+	indexPayload := catalog.Index{
+		SchemaVersion: catalogSchemaVersion,
+		GeneratedAt:   generatedAt,
+		Episodes:      episodes,
+	}
+	indexBytes, err := json.MarshalIndent(indexPayload, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal index: %w", err)
+	}
+	indexBytes = append(indexBytes, '\n')
+	if err := writeFileAtomic(filepath.Join(dataDir, "data", "index.json"), indexBytes); err != nil {
+		return nil, fmt.Errorf("write index.json: %w", err)
+	}
+
+	metaBytes, err := json.MarshalIndent(buildSeriesMeta(videos), "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal meta: %w", err)
+	}
+	metaBytes = append(metaBytes, '\n')
+	if err := writeFileAtomic(filepath.Join(dataDir, "meta", "series", "onepace.json"), metaBytes); err != nil {
+		return nil, fmt.Errorf("write meta/series/onepace.json: %w", err)
+	}
+
+	removed, err := CleanStaleSubtitles(staticDir, keepPaths)
+	if err != nil {
+		return nil, fmt.Errorf("clean stale subtitles: %w", err)
+	}
+	summary.RemovedSubtitles = removed
+
+	logger.Info("scrape complete",
+		"episodes", summary.Episodes,
+		"onePaceEpisodes", summary.OnePaceEpisodes,
+		"kaiEpisodes", summary.KaiEpisodes,
+		"extendedVariants", summary.ExtendedVariants,
+		"rssEnriched", summary.RSSEnriched,
+		"removedSubtitles", summary.RemovedSubtitles,
+		"warnings", len(summary.Warnings),
+	)
+	return summary, nil
+}
+
+func parseArcOrder(path string) ([]string, map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read arcs config %s: %w", path, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse arcs config %s: %w", path, err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, nil, fmt.Errorf("parse arcs config %s: expected JSON object", path)
+	}
+
+	order := make([]string, 0)
+	prefixes := make(map[string]string)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse arcs config %s: read key: %w", path, err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, nil, fmt.Errorf("parse arcs config %s: expected string key", path)
+		}
+		var val string
+		if err := dec.Decode(&val); err != nil {
+			return nil, nil, fmt.Errorf("parse arcs config %s: read value for %q: %w", path, key, err)
+		}
+		if _, exists := prefixes[key]; exists {
+			return nil, nil, fmt.Errorf("parse arcs config %s: duplicate arc key %q", path, key)
+		}
+		order = append(order, key)
+		prefixes[key] = val
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, nil, fmt.Errorf("parse arcs config %s: expected closing brace: %w", path, err)
+	}
+	return order, prefixes, nil
+}
+
+func fetchExtendedTorrent(ctx context.Context, extHash, torrentURL string, nyaa NyaaResolver, torrents TorrentStore) (*TorrentInfo, error) {
+	torrentURL = strings.TrimSpace(torrentURL)
+	var firstErr error
+	if torrentURL != "" {
+		info, err := torrents.Fetch(ctx, extHash, torrentURL)
+		if err == nil {
+			return info, nil
+		}
+		firstErr = err
+	}
+
+	nyaaID, err := nyaa.LookupIDByHash(ctx, extHash)
+	if err != nil {
+		if firstErr != nil {
+			return nil, fmt.Errorf("%v; nyaa fallback failed: %w", firstErr, err)
+		}
+		return nil, err
+	}
+	dl := strings.TrimSpace(nyaa.DownloadURL(nyaaID))
+	if dl == "" {
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return nil, fmt.Errorf("empty nyaa download url for id %s", nyaaID)
+	}
+	return torrents.Fetch(ctx, extHash, dl)
+}
+
+func matchExtendedFile(info *TorrentInfo, crc32 string) (fileIdx *int, fileName string, fileSize int64, ok bool) {
+	if info == nil || len(info.Files) == 0 {
+		return nil, "", 0, false
+	}
+	if crc32 != "" {
+		if idx, name, size, matched := MatchCRC32(info, crc32); matched {
+			return idx, name, size, true
+		}
+	}
+	if len(info.Files) == 1 {
+		f := info.Files[0]
+		return nil, f.Name, f.Size, true
+	}
+	for _, f := range info.Files {
+		lower := strings.ToLower(f.Name)
+		if strings.HasSuffix(lower, ".mkv") || strings.HasSuffix(lower, ".mp4") || strings.HasSuffix(lower, ".avi") || strings.HasSuffix(lower, ".webm") {
+			idx := f.Index
+			return &idx, f.Name, f.Size, true
+		}
+	}
+	f := info.Files[0]
+	idx := f.Index
+	return &idx, f.Name, f.Size, true
+}
+
+func allCovered(nums []int, covered map[int]bool) bool {
+	for _, n := range nums {
+		if !covered[n] {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeTrackers(groups ...[]string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, g := range groups {
+		for _, tr := range g {
+			tr = strings.TrimSpace(tr)
+			if tr == "" {
+				continue
+			}
+			if _, exists := seen[tr]; exists {
+				continue
+			}
+			seen[tr] = struct{}{}
+			out = append(out, tr)
+		}
+	}
+	return out
+}
+
+func buildSeriesMeta(videos []catalog.Video) catalog.MetaResponse {
+	return catalog.MetaResponse{
+		Meta: catalog.Meta{
+			ID:          "onepace",
+			Type:        "series",
+			Name:        "One Pace",
+			Poster:      "https://image.tmdb.org/t/p/original/kuOOvNZWcUWmkftvmoiWEHk0Fsk.jpg",
+			Website:     "https://onepace.net",
+			Genres:      []string{"Animation", "Fantasy", "Comedy", "Adventure", "Action"},
+			Description: "One Pace is a fan project that recuts the One Piece anime in an endeavor to bring it more in line with the pacing of the original manga by Eiichiro Oda. The team accomplishes this by removing filler scenes not present in the source material. This process requires meticulous editing and quality control to ensure seamless music and transitions.",
+			Director:    []string{"Toei Animation"},
+			Logo:        "https://onepace.net/images/one-pace-logo.svg",
+			Background:  "https://wallpaperaccess.com/full/1188345.png",
+			Videos:      videos,
+		},
+	}
+}

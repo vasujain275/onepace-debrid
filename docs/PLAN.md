@@ -752,7 +752,7 @@ flowchart TD
 - [x] **Slice 1.2** — Stateless Config Token & `ADDON_PASSWORD` Security Package
 - [x] **Slice 2.1** — Google Sheets, Nyaa & Torrent Bencode Ingest
 - [x] **Slice 2.2** — One Pace RSS Enrichment (`onepace.net/en/releases/rss.xml`)
-- [ ] **Slice 2.3** — Subtitles Converter, Kai Gap-Filler, `scrape` Runner & Parity Check
+- [x] **Slice 2.3** — Subtitles Converter, Kai Gap-Filler, `scrape` Runner & Parity Check
 - [ ] **Slice 3.1** — Debrid Interface, TorBox Client, File Matcher & TTL Cache
 - [ ] **Slice 3.2** — Immutable In-Memory Catalog Store & Embedded Status MP4
 - [ ] **Slice 4.1** — `chi` Server, Middleware & Stremio/Nuvio Addon Endpoints

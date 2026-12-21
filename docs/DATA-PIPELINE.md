@@ -1,6 +1,6 @@
-# Data Pipeline & Ingest Status
+# Data Pipeline & Scraper
 
-This document distinguishes the **implemented** Slice 2.1–2.2 ingest and enrichment layers from **planned** subtitle, Kai, and runner components.
+This document covers the **implemented** Phase 2 data pipeline (Slices 2.1–2.3): Google Sheets ingest, Nyaa lookup/cache, pure-Go `.torrent` bencode parser/fetcher, One Pace RSS enrichment, subtitle conversion, Kai gap-filling, end-to-end scrape runner, and CLI wiring.
 
 ## Implementation Status
 
@@ -12,11 +12,15 @@ This document distinguishes the **implemented** Slice 2.1–2.2 ingest and enric
 - **Implemented (Slice 2.2):**
   - [`internal/scraper/rss.go`](../internal/scraper/rss.go) — Stdlib `encoding/xml` One Pace RSS enrichment parser, index, and gracefully degrading HTTP client (`EpisodeCutKey`, `RSSIndex`, `NewRSSIndex`, `LookupByEpisode`, `LookupExtendedCut`, `ParseRSS`, `RSSClient`, `NewRSSClient`, `Fetch`).
   - [`internal/scraper/testdata/rss_sample.xml`](../internal/scraper/testdata/rss_sample.xml) and [`internal/scraper/rss_test.go`](../internal/scraper/rss_test.go) — Fixture and unit tests covering regular/extended cuts, legacy items without `<dl>`, batch packs, malformed HTML/changelogs, and failure fallbacks.
-- **Planned (Slice 2.3):** Subtitles `ffmpeg` converter (`internal/scraper/subtitles.go`), Kai gap-filler (`internal/scraper/kai.go`), scrape runner integrating Sheets + RSS + Extended Cuts (`internal/scraper/runner.go`), and `onepace scrape` CLI wiring in `cmd/onepace/main.go`.
+- **Implemented (Slice 2.3):**
+  - [`internal/scraper/subtitles.go`](../internal/scraper/subtitles.go) — `ffmpeg` ASS-to-SRT converter, `{...}` tag stripper, language deduplication, relative `static/` paths, and stale `.srt` cleanup (`LangCodes`, `FFmpegRunner`, `SubtitleConverter`, `StripASSTags`, `CleanStaleSubtitles`).
+  - [`internal/scraper/kai.go`](../internal/scraper/kai.go) — Legacy-parity anime episode range parser and config loaders (`KaiEpisode`, `KaiDataset`, `LoadKaiDataset`, `LoadArcPrefixes`, `GetCoveredAnimeEpisodes`).
+  - [`internal/scraper/runner.go`](../internal/scraper/runner.go) — End-to-end orchestrator (`Run`, `ScrapeOptions`, `ScrapeSummary`, `parseArcOrder`, extended-cut pairing, Kai gap-fill, atomic JSON output writes, stale subtitle pruning).
+  - [`cmd/onepace/main.go`](../cmd/onepace/main.go) — `onepace scrape` subcommand wired to environment variables and `SIGINT`/`SIGTERM`. (`serve` remains a stub until Slice 4.1.)
 
 ---
 
-## Constants & DTOs (Implemented)
+## Constants & DTOs
 
 Source: [`internal/scraper/types.go`](../internal/scraper/types.go)
 
@@ -28,84 +32,127 @@ Source: [`internal/scraper/types.go`](../internal/scraper/types.go)
 | `DefaultNyaaBaseURL` | `https://nyaa.si` |
 | `DefaultRSSURL` | `https://onepace.net/en/releases/rss.xml` |
 
-`RSSItem` is populated by [`internal/scraper/rss.go`](../internal/scraper/rss.go) (Slice 2.2).
+---
+
+## End-to-End Pipeline Flow (`scraper.Run`)
+
+Source: [`internal/scraper/runner.go`](../internal/scraper/runner.go)
+
+1. **Config loading:**
+   - `parseArcOrder` decodes `config/arcs.json` token-by-token (preserving JSON key order) to assign 1-based `season` numbers and map each arc title to its episode ID prefix (e.g. `"Romance Dawn"` → `"RO"`). Rejects duplicate arc keys.
+   - `LoadKaiDataset` reads `config/kai.json` (`infoHash` + ordered `episodes[]`).
+2. **Upstream fetch:**
+   - `SheetsClient.FetchEpisodes` retrieves canonical arc/episode rows and descriptions (fatal on failure).
+   - If `RSS_ENABLED=true`, `RSSClient.Fetch` retrieves `RSS_URL`. Any network/HTTP/size/XML error logs a warning and returns an empty `*RSSIndex` so the scrape continues unaffected.
+3. **Per-episode assembly (regular variant):**
+   - Validates arc exists in `config/arcs.json` and episode ID `<prefix>_<num>` is unique.
+   - Resolves Nyaa URL via `NyaaClient.ResolveURL` to obtain `(nyaaID, infoHash)`.
+   - Looks up RSS metadata via `rssIdx.LookupByEpisode(infoHash, crc32)`.
+   - Fetches `.torrent` via `TorrentFetcher.Fetch` trying **direct RSS `.torrent` URL first**, then `NyaaClient.DownloadURL(nyaaID)`.
+   - Matches target file with `MatchCRC32`; if unmatched, records a warning and skips the episode.
+   - Converts matching `.ass` subtitles via `SubtitleConverter.ConvertEpisode` (logs warning and continues without subtitles on failure). Tracks emitted `static/<id>_<lang>.srt` paths in `keepPaths`.
+   - Builds the `"regular"` `catalog.StreamVariant` with `source: "onepace"`, merged/deduped trackers (torrent announce list + RSS magnet `tr=`), and RSS metadata (`resolution`, `audioTracks`, `subtitleTracks`, `dubtitles`, `mangaChapters`, plus fallback `animeEpisodes`).
+4. **Extended cut pairing (optional 2nd variant):**
+   - Checks `rssIdx.LookupExtendedCut(ep.Arc, ep.Number)`.
+   - If found with a distinct `infoHash` (or distinct `crc32`), fetches the extended torrent (direct RSS `.torrent` URL first, then Nyaa `LookupIDByHash` + `DownloadURL`).
+   - Matches the extended file via `matchExtendedFile` (CRC32 → single-file → first `.mkv`/`.mp4`/`.avi`/`.webm` → `Files[0]`).
+   - Appends a second `StreamVariant` with `variant: "extended"` and `source: "onepace"`, reusing the episode's `subs`. Extended-cut fetch or match failures log a warning and keep the regular variant.
+5. **Coverage tracking & Kai gap-fill:**
+   - Parses each One Pace episode's `animeEpisodes` via `GetCoveredAnimeEpisodes` into `coveredAnime`.
+   - Iterates `kai.Episodes` in slice order: skips entries without `anime_episodes`, skips episodes whose parsed anime numbers are empty or fully covered, validates the Kai arc exists in `config/arcs.json`, appends at `maxEpBySeason[season] + 1` with `source: "kai"` and `fileIdx: &i` (slice index preserved).
+6. **Output & cleanup:**
+   - Sorts `videos[]` by `(Season, Episode)`.
+   - Atomically writes `data/index.json` (`schemaVersion: 1`, `generatedAt` UTC RFC3339, `episodes` map) and `meta/series/onepace.json` (`buildSeriesMeta(videos)`). (`catalog/series/seriesCatalog.json` is seeded and not regenerated by `Run`.)
+   - Calls `CleanStaleSubtitles(staticDir, keepPaths)` to delete orphaned `*.srt` files.
+   - Logs a `ScrapeSummary` (`episodes`, `onePaceEpisodes`, `kaiEpisodes`, `extendedVariants`, `rssEnriched`, `removedSubtitles`, `warnings`).
 
 ---
 
-## Google Sheets Ingest (Implemented)
+## Stage Details
 
-Source: [`internal/scraper/sheets.go`](../internal/scraper/sheets.go)
+### Google Sheets Ingest ([`sheets.go`](../internal/scraper/sheets.go))
 
-- Uses plain `net/http` (no Google SDK) with a `15s` timeout against `spreadsheets.get` with `includeGridData=true` and `fields=sheets(properties.title,data.rowData.values(formattedValue,hyperlink))`.
-- **Fetch flow (`SheetsClient.FetchEpisodes`):**
-  1. Fetches `DESCRIPTIONS` (`A2:D`) concurrently with the `EPISODES` overview (`B2:B`); cancels the shared request context on failure.
-  2. Extracts hyperlinked arc titles from overview `B2:B`, stripping trailing status tags via `\s+\((TBR|WIP)\)$`.
-  3. Batch-fetches all arc tabs in one request as `'<title>'!B2:G`, escaping single quotes (`'` → `''`).
-  4. Merges `EpisodeMetadata` (`Title` when non-empty, and `Overview`) onto matching `(arcName, epNum)` entries.
-- **Row filtering & numbering:**
-  - Episode numbers come from raw row index (`rowIdx + 1`).
-  - Rows without a torrent hyperlink in column `G` (index `5` within `B2:G`) are skipped, and episodes whose title matches ` \(G8\)$` are skipped — both preserve raw row-index numbering for subsequent rows.
-- **Date parsing:** `ParseReleaseDate` tries common ISO, slash, and English month layouts and returns zero `time.Time` on empty or unparseable values.
-- **Secret safety:** `SheetsClient.redact` applies `logging.RedactAuth`, strips `key=<value>` query params, and replaces raw or URL-escaped `APIKey` occurrences with `[REDACTED]` in all error messages.
+- Plain `net/http` (`15s` timeout) against `spreadsheets.get` with `includeGridData=true` and `fields=sheets(properties.title,data.rowData.values(formattedValue,hyperlink))`.
+- Fetches `DESCRIPTIONS` (`A2:D`) concurrently with `EPISODES` overview (`B2:B`); extracts hyperlinked arc titles stripping `\s+\((TBR|WIP)\)$`; batch-fetches all arc tabs as `'<title>'!B2:G` (escaping `'` → `''`).
+- Episode numbers come from raw row index (`rowIdx + 1`). Rows without a torrent hyperlink in column `G` and titles matching ` \(G8\)$` are skipped while preserving subsequent row-index numbers.
+- `ParseReleaseDate` tries common ISO, slash, and English month layouts (zero `time.Time` if empty/unparseable).
+- `SheetsClient.redact` applies `logging.RedactAuth`, strips `key=<value>` params, and replaces raw or URL-escaped `APIKey` with `[REDACTED]` in all error messages.
 
----
+### Nyaa Lookup & Cache ([`nyaa.go`](../internal/scraper/nyaa.go))
 
-## Nyaa Lookup & Cache (Implemented)
+- Default `15s` timeout, `4 MiB` response cap, `1 req/s` context-aware rate limiter, `User-Agent: onepace-debrid/1.0`.
+- Supports `<BaseURL>/view/<id>` (`<kbd>([0-9a-fA-F]{40})</kbd>`) and `<BaseURL>/?q=<hash>` (follows redirect to `/view/<id>` and validates hash match when 40 hex chars).
+- Stores lowercase bidirectional mappings (`nyaaID ↔ infoHash`) in `<CacheDir>/nyaa.json` guarded by `sync.Mutex` and written via `writeFileAtomic`. Failed lookups are never cached.
 
-Source: [`internal/scraper/nyaa.go`](../internal/scraper/nyaa.go)
+### Torrent Bencode Parser & Fetcher ([`torrent.go`](../internal/scraper/torrent.go))
 
-- `NyaaClient` (default `15s` HTTP timeout, `4 MiB` response read cap, `1 req/s` context-aware rate limiter, `User-Agent: onepace-debrid/1.0`) supports:
-  - `<BaseURL>/view/<id>` — extracts `<kbd>([0-9a-fA-F]{40})</kbd>` from HTML.
-  - `<BaseURL>/?q=<hash>` — follows redirects to `<BaseURL>/view/<id>`, validates `<kbd>` hash matches `queryHash` when 40 hex chars (falling back to the 40-hex query hash if `<kbd>` is absent).
-  - `LookupIDByHash(ctx, infoHash)` and `DownloadURL(nyaaID)` (`<BaseURL>/download/<id>.torrent`).
-- All cached keys and values are normalized lowercase.
-- **Persistence:** Bidirectional mapping (`nyaaID -> infoHash` and `infoHash -> nyaaID`) stored in `<CacheDir>/nyaa.json`, guarded by a `sync.Mutex` and written atomically via temp file + `chmod 0644` + `os.Rename` (`writeFileAtomic`).
-- Failed HTTP requests, non-200 responses, missing redirects, hash mismatches, and unresolvable missing `<kbd>` hashes (non-40-hex searches or `/view/` pages) are never cached.
+- Pure-Go stdlib bencode decoder (`ParseTorrent`): zero external deps (`CGO_ENABLED=0`), max depth `64`, rejects leading zeros, trailing bytes, non-string dict keys, and negative lengths.
+- Computes lowercase SHA-1 `infoHash` from raw `info` dict bytes; supports single-file (`fileIdx = nil`) and multi-file (`&file.Index`) torrents; flattens and deduplicates `announce` + `announce-list` trackers.
+- `MatchCRC32`: case-insensitive suffix match against `[<crc32>].mkv`.
+- `TorrentFetcher.Fetch`: validates 40-hex `infoHash`, checks `<CacheDir>/<infoHash>.torrent` first (verifying hash), otherwise tries provided `downloadURLs` in order (`1 req/s`, `15s` timeout, `16 MiB` cap) and caches raw bytes atomically.
 
----
+### RSS Enrichment ([`rss.go`](../internal/scraper/rss.go))
 
-## Torrent Bencode Parser & Fetcher (Implemented)
+- Stdlib `encoding/xml` supporting default RSS and `torrent:` (`http://xmlns.ezrss.it/0.1/`) namespaces.
+- Extracts `torrent:infoHash` (lowercase), `torrent:magnetURI` (`tr=` trackers + `dn=` CRC32 fallback), `torrent:fileName`, `<enclosure url="...">` (preferring `type="application/x-bittorrent"`), `<category>` (`cut/regular` / `cut/extended` with title fallback), `<link>`, and `<pubDate>`.
+- Parses CRC32 (`\[([0-9A-Fa-f]{8})\]`, uppercased) from title → magnet `dn=` → `torrent:fileName`.
+- Parses `<description>` CDATA `<dl><dt>/<dd>` metadata (`Covered manga chapters`, `Covered anime episodes`, `Resolution`, `Subtitle tracks`, `Dubtitles`, `Audio tracks`), tolerates malformed HTML/`<details>` changelogs, and normalizes en/em-dashes (`–`/`—`) to `-`.
+- Batch items (e.g., `01-24`) are marked `IsBatch = true` and excluded from `ByEpisodeCut`.
+- `RSSClient` (`15s` timeout, `8 MiB` cap) logs `slog.Warn` and returns an empty `*RSSIndex` on any fetch/parse failure.
 
-Source: [`internal/scraper/torrent.go`](../internal/scraper/torrent.go)
+### Subtitles Converter ([`subtitles.go`](../internal/scraper/subtitles.go))
 
-- **Pure-Go stdlib bencode decoder** (`ParseTorrent`):
-  - Zero external bencode dependencies (`CGO_ENABLED=0` friendly).
-  - Enforces max nesting depth `64`, rejects leading zeros in ints/string lengths, trailing bytes, non-string dict keys, and negative lengths.
-  - Captures the exact raw `info` dictionary byte span to compute lowercase SHA-1 `infoHash`.
-  - Supports both multi-file torrents (`info.files`, joining `path[]` segments with `/`) and single-file torrents (`info.length`, `Index: 0`, `Name: info.name`).
-  - Flattens and deduplicates tracker URLs from `announce` and `announce-list` tiers while preserving order.
-- **CRC32 matching (`MatchCRC32`):**
-  - Case-insensitive suffix match against `[<crc32>].mkv`.
-  - Returns `fileIdx = nil` for single-file torrents and `&file.Index` for multi-file torrents.
-- **Fetching & caching (`TorrentFetcher.Fetch`):**
-  - Validates non-empty `infoHash` is exactly 40 hex chars (normalized lowercase).
-  - Reads `<CacheDir>/<infoHash>.torrent` first and verifies the parsed `infoHash` matches.
-  - Otherwise tries provided direct `downloadURLs` in order (rate-limited at `1 req/s`, `15s` timeout, `16 MiB` max file size), verifies `infoHash` when non-empty, and caches exact raw bytes atomically via `writeFileAtomic`.
+- Maps all 12 legacy language names verbatim via `LangCodes`: `Alternate`/`English`/`Extended` → `eng`, `Arabic` → `ara`, `Deutsch` → `ger`, `French` → `fre`, `Italian` → `ita`, `Japanese` → `jpn`, `Polish` → `pol`, `Portugues` → `por`, `Spanish` → `spa`, `Turkish` → `tur`.
+- Directory entries are sorted deterministically (`sort.Strings`) and filtered to `.ass` files containing ` <arcTitle> <ep:02d> `.
+- Language name defaults to `"English"` unless matched by `\] ([^\[\]]+?)(?: Extended)?\.ass$`. Duplicate ISO-639-2 codes per episode are skipped (first in sorted order wins).
+- Invokes pluggable `FFmpegRunner` (defaults to `ffmpeg -y -i <inputASS> <outputSRT>`), strips `{...}` ASS override blocks via `StripASSTags`, and emits relative `static/<id>_<lang>.srt` paths (no hardcoded domain).
+- Missing or empty `SubtitlesDir` returns `nil, nil` gracefully.
+- `CleanStaleSubtitles` deletes any `*.srt` in `StaticDir` whose `static/<name>` path is absent from `keepPaths` (ignores missing `StaticDir`).
+- **Known non-blocking caveat:** `ffmpeg` writes directly to `outputPath` before `StripASSTags` reads it back and overwrites it via `writeFileAtomic`. If `ffmpeg` fails mid-write, a partial `.srt` can sit at `outputPath` until the next run or stale cleanup (it is excluded from `keepPaths`).
+
+### Kai Gap-Filler ([`kai.go`](../internal/scraper/kai.go))
+
+- `GetCoveredAnimeEpisodes` ports legacy `scripts/utils.ts` verbatim: strips `Ep. `, ` (Intro)`, and `\n`; splits on `, ?`; expands single numbers and `min-max` ranges (deduplicating); skips `Episode of (Nami|Luffy|Merry|Sabo|East Blue|Sky Island)` specials and `.+ \(movie \d+\)` movies; returns an error on unknown tokens or inverted ranges.
+- `config/kai.json` contains a title-only placeholder entry (`"Natural Born King"`) at slice index `66` with no `anime_episodes`. The runner skips it for gap-filling while keeping it in place so subsequent entries preserve their exact `fileIdx` offset against the Kai batch torrent.
 
 ---
 
-## RSS Enrichment (Implemented)
+## CLI Wiring (`onepace scrape`)
 
-Source: [`internal/scraper/rss.go`](../internal/scraper/rss.go)
+Source: [`cmd/onepace/main.go`](../cmd/onepace/main.go)
 
-- **XML parsing (`ParseRSS`):**
-  - Uses stdlib `encoding/xml` (zero external XML dependencies) handling live feed namespaces (`https://www.rssboard.org/rss-specification` default namespace and `http://xmlns.ezrss.it/0.1/` `torrent:` prefix).
-  - Extracts `torrent:infoHash` (normalized lowercase), `torrent:magnetURI` (deduplicated `tr=` trackers and `dn=` CRC32 fallback), `torrent:fileName` (strips trailing `.torrent` when falling back from a non-`.mkv` title), `<enclosure url="...">` (preferring `type="application/x-bittorrent"`), `<category>` (`cut/regular` / `cut/extended`, with title fallback for `extended cut`), `<link>`, and `<pubDate>` (`RFC1123Z`, `RFC1123`, `RFC822Z`, `RFC822`).
-  - Extracts CRC32 via `\[([0-9A-Fa-f]{8})\]` (uppercased) checking title, magnet `dn=`, then `torrent:fileName`.
-  - Parses `<description>` CDATA `<dl><dt>/<dd>` metadata (`Covered manga chapters`, `Covered anime episodes`, `Resolution`, `Subtitle tracks`, `Dubtitles`, `Audio tracks`), tolerates malformed HTML and `<details>` changelogs, and normalizes en-dash/em-dash (`–`/`—`) ranges to `-`.
-  - Marks multi-episode batch items (e.g., `01-24`) with `IsBatch = true` and excludes them from `ByEpisodeCut`.
-- **Indexing & lookup (`RSSIndex`, `NewRSSIndex`, `EpisodeCutKey`):**
-  - Indexes items in `Items`, `ByInfoHash` (lowercase), `ByCRC32` (uppercase), and `ByEpisodeCut` (`{Arc, Episode, Cut}` with normalized lowercase arc).
-  - `LookupByEpisode(infoHash, crc32)` checks `ByInfoHash` first, then `ByCRC32`.
-  - `LookupExtendedCut(arcTitle, episodeNum)` looks up the matching `Cut: "extended"` entry for pairing with Sheets episodes.
-- **Fetching & graceful degradation (`RSSClient`, `NewRSSClient`, `Fetch`):**
-  - Defaults to `DefaultRSSURL` and a `15s` HTTP timeout; caps response bodies at `8 MiB`.
-  - On HTTP error, timeout, non-200 status, oversized body, or invalid XML, logs a structured `slog.Warn` and returns an empty non-nil `*RSSIndex` (never fails the scrape).
+- Loads optional `.env` via `godotenv.Load()` and handles `SIGINT`/`SIGTERM` via `signal.NotifyContext`.
+- Environment variables:
+  - `GOOGLE_API_KEY` (required)
+  - `DATA_DIR` (default `"."`; cache at `<DATA_DIR>/cache`, outputs under `<DATA_DIR>/data/`, `<DATA_DIR>/meta/`, `<DATA_DIR>/static/`)
+  - `SUBTITLES_DIR` (default `"./scripts/subtitles/main/Release/Final Subs"`)
+  - `RSS_URL` (default `scraper.DefaultRSSURL`)
+  - `RSS_ENABLED` (default `true`)
+  - `LOG_LEVEL` (default `"info"`)
+  - `LOG_FORMAT` (default `"json"`)
+- `onepace serve` remains a stub pending Slice 4.1.
 
 ---
 
-## Planned Pipeline Stages (Not Yet Implemented)
+## Invariants & Failure Modes
 
-- **Subtitles Converter (Slice 2.3 — `internal/scraper/subtitles.go`):** Convert `.ass` subtitles to `.srt` via `ffmpeg`, strip `{...}` ASS tags, map legacy language names, emit relative `static/<id>_<lang>.srt` paths, deduplicate languages, and remove stale `.srt` files.
-- **Kai Gap-Filler (Slice 2.3 — `internal/scraper/kai.go`):** Port anime range parsing (`Episode of ...` specials and movie skip rules) and fill uncovered episodes from `config/kai.json` with `source: "kai"`.
-- **Scrape Runner & CLI Wiring (Slice 2.3 — `internal/scraper/runner.go`, `cmd/onepace/main.go`):** Orchestrate Sheets + optional RSS + torrent matching + extended cuts + subtitles + Kai, validate invariants, atomically write `data/index.json` and `meta/series/onepace.json`, and wire `onepace scrape` to env vars (`GOOGLE_API_KEY`, `SUBTITLES_DIR`, `RSS_URL`, `RSS_ENABLED`, `DATA_DIR`).
+| Condition | Behavior |
+|---|---|
+| Unknown arc in Sheets or Kai (`config/arcs.json`) | Fatal error (scrape aborts before writing outputs) |
+| Duplicate arc key in `config/arcs.json` | Fatal error |
+| Duplicate episode ID (`<prefix>_<num>`) | Fatal error |
+| Google Sheets / Nyaa / regular torrent fetch failure | Fatal error (no partial JSON written) |
+| RSS fetch, HTTP error, timeout, or invalid XML | Non-fatal warning; falls back to empty `*RSSIndex` |
+| Regular episode CRC32 missing in torrent | Non-fatal warning; episode skipped |
+| Subtitle dir missing or empty | Silent no-op (`nil, nil`) |
+| Subtitle `ffmpeg` conversion error | Non-fatal warning; episode kept without subtitles |
+| Extended cut torrent fetch/match failure | Non-fatal warning; regular variant kept |
+| Invalid `animeEpisodes` range (One Pace or Kai) | Non-fatal warning; episode kept (Kai entry skipped) |
+| Unreferenced `*.srt` in `static/` | Removed after output writes via `CleanStaleSubtitles` |
+
+---
+
+## Live Parity Status
+
+- **Live Sheets scrape parity:** `BLOCKED/NOT_RUN` — `GOOGLE_API_KEY` is unset and `scripts/subtitles/` is absent in this environment.
+- **Legacy baseline (from [`PLAN.md`](./PLAN.md) §3.3):** Legacy `/home/vasu/personal/onepace-stremio-debrid` contains `463` meta videos, `465` stream files (`4` orphans: `BA_9`, `SK_26`, `SK_27`, `SK_28`), and `2` meta videos without streams (`PH_13`, `WA_1`). Re-run parity comparison once credentials and the subtitles checkout are available (e.g. in CI or a configured local environment).

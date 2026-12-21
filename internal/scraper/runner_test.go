@@ -1,0 +1,529 @@
+package scraper
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vasujain275/onepace-debrid/internal/catalog"
+)
+
+type fakeSheets struct {
+	episodes []SheetEpisode
+	err      error
+}
+
+func (f *fakeSheets) FetchEpisodes(context.Context) ([]SheetEpisode, error) {
+	return f.episodes, f.err
+}
+
+type fakeNyaa struct {
+	resolved map[string]struct{ id, hash string }
+	byHash   map[string]string
+	err      error
+}
+
+func (f *fakeNyaa) ResolveURL(_ context.Context, rawURL string) (string, string, error) {
+	if f.err != nil {
+		return "", "", f.err
+	}
+	res, ok := f.resolved[rawURL]
+	if !ok {
+		return "", "", errors.New("unexpected nyaa url: " + rawURL)
+	}
+	return res.id, res.hash, nil
+}
+
+func (f *fakeNyaa) LookupIDByHash(_ context.Context, infoHash string) (string, error) {
+	if id, ok := f.byHash[strings.ToLower(infoHash)]; ok {
+		return id, nil
+	}
+	return "", errors.New("hash not found: " + infoHash)
+}
+
+func (f *fakeNyaa) DownloadURL(nyaaID string) string {
+	return "https://nyaa.example/download/" + nyaaID + ".torrent"
+}
+
+type fakeTorrents struct {
+	byHash      map[string]*TorrentInfo
+	errByHash   map[string]error
+	seenURLs    map[string][]string
+	failFirstOf map[string]string
+}
+
+func (f *fakeTorrents) Fetch(_ context.Context, infoHash string, downloadURLs ...string) (*TorrentInfo, error) {
+	h := strings.ToLower(infoHash)
+	if f.seenURLs != nil {
+		f.seenURLs[h] = append(f.seenURLs[h], downloadURLs...)
+	}
+	if f.failFirstOf != nil {
+		for _, u := range downloadURLs {
+			if u == f.failFirstOf[h] {
+				return nil, errors.New("simulated primary download failure")
+			}
+		}
+	}
+	if err, ok := f.errByHash[h]; ok {
+		return nil, err
+	}
+	info, ok := f.byHash[h]
+	if !ok {
+		return nil, errors.New("torrent not found: " + h)
+	}
+	return info, nil
+}
+
+type fakeRSS struct {
+	idx *RSSIndex
+}
+
+func (f *fakeRSS) Fetch(context.Context) *RSSIndex {
+	return f.idx
+}
+
+type fakeSubtitles struct {
+	byID map[string][]catalog.SubtitleRef
+	err  error
+}
+
+func (f *fakeSubtitles) ConvertEpisode(_ context.Context, _ string, _ int, videoID string) ([]catalog.SubtitleRef, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.byID[videoID], nil
+}
+
+func writeTestConfigs(t *testing.T, dir string, kai KaiDataset) (arcsPath, kaiPath string) {
+	t.Helper()
+	arcsPath = filepath.Join(dir, "arcs.json")
+	arcsJSON := "{\n  \"Romance Dawn\": \"RO\",\n  \"Orange Town\": \"OR\"\n}\n"
+	if err := os.WriteFile(arcsPath, []byte(arcsJSON), 0o644); err != nil {
+		t.Fatalf("write arcs.json: %v", err)
+	}
+	kaiPath = filepath.Join(dir, "kai.json")
+	kb, err := json.Marshal(kai)
+	if err != nil {
+		t.Fatalf("marshal kai.json: %v", err)
+	}
+	if err := os.WriteFile(kaiPath, kb, 0o644); err != nil {
+		t.Fatalf("write kai.json: %v", err)
+	}
+	return arcsPath, kaiPath
+}
+
+func TestRunFullScrape(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "out")
+	staticDir := filepath.Join(dataDir, "static")
+	if err := os.MkdirAll(staticDir, 0o755); err != nil {
+		t.Fatalf("mkdir static: %v", err)
+	}
+	// Seed one active subtitle file and one stale subtitle file.
+	if err := os.WriteFile(filepath.Join(staticDir, "RO_1_eng.srt"), []byte("keep"), 0o644); err != nil {
+		t.Fatalf("seed active srt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(staticDir, "OLD_99_eng.srt"), []byte("stale"), 0o644); err != nil {
+		t.Fatalf("seed stale srt: %v", err)
+	}
+
+	const (
+		hashRO1    = "1111111111111111111111111111111111111111"
+		hashRO1Ext = "2222222222222222222222222222222222222222"
+		hashRO2    = "3333333333333333333333333333333333333333"
+		hashOR1    = "4444444444444444444444444444444444444444"
+		kaiHash    = "58a1e3423c46b9f49c167918602a118739ef1941"
+	)
+
+	kai := KaiDataset{
+		InfoHash: kaiHash,
+		Episodes: []KaiEpisode{
+			{Arc: "Romance Dawn", Title: "Already Covered", AnimeEpisodes: "1-2"},
+			{Arc: "Romance Dawn", Title: "Natural Born King"}, // placeholder with empty anime_episodes
+			{Arc: "Orange Town", Title: "Buggy the Clown", AnimeEpisodes: "5-6", Released: "1999-12-29T00:00:00.000Z"},
+		},
+	}
+	arcsPath, kaiPath := writeTestConfigs(t, tmp, kai)
+
+	rssIdx := NewRSSIndex()
+	ro1RSS := RSSItem{
+		InfoHash:       hashRO1,
+		CRC32:          "AAAAAAAA",
+		TorrentURL:     "https://rss.example/ro1.torrent",
+		Resolution:     "1080p",
+		AudioTracks:    []string{"Japanese", "English"},
+		SubtitleTracks: []string{"English"},
+		Dubtitles:      []string{"English"},
+		MangaChapters:  "1",
+		AnimeEpisodes:  "1-2",
+		Trackers:       []string{"udp://tracker-rss:80", "udp://tracker-shared:80"},
+		ArcTitle:       "Romance Dawn",
+		EpisodeNumber:  1,
+		Cut:            "regular",
+	}
+	ro1Ext := RSSItem{
+		InfoHash:       hashRO1Ext,
+		CRC32:          "BBBBBBBB",
+		TorrentURL:     "https://rss.example/ro1-ext.torrent",
+		Resolution:     "1080p",
+		AudioTracks:    []string{"Japanese"},
+		SubtitleTracks: []string{"English"},
+		Trackers:       []string{"udp://tracker-ext:80"},
+		ArcTitle:       "Romance Dawn",
+		EpisodeNumber:  1,
+		Cut:            "extended",
+	}
+	rssIdx.ByInfoHash[hashRO1] = ro1RSS
+	rssIdx.ByCRC32["AAAAAAAA"] = ro1RSS
+	rssIdx.ByEpisodeCut[EpisodeCutKey{Arc: "romance dawn", Episode: 1, Cut: "extended"}] = ro1Ext
+
+	seenURLs := make(map[string][]string)
+	fixedNow := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	var logBuf bytes.Buffer
+
+	summary, err := Run(context.Background(), ScrapeOptions{
+		DataDir:    dataDir,
+		ArcsPath:   arcsPath,
+		KaiPath:    kaiPath,
+		RSSEnabled: true,
+		Logger:     slog.New(slog.NewJSONHandler(&logBuf, nil)),
+		Now:        func() time.Time { return fixedNow },
+		Sheets: &fakeSheets{
+			episodes: []SheetEpisode{
+				// Deliberately emit Orange Town first to assert sorting.
+				{
+					Arc:           "Orange Town",
+					Number:        1,
+					Title:         "Unmatched Episode",
+					AnimeEpisodes: "5-6",
+					Download:      SheetDownload{CRC32: "DEADDEAD", NyaaURL: "https://nyaa.example/view/4"},
+				},
+				{
+					Arc:           "Romance Dawn",
+					Number:        2,
+					Title:         "Morgan",
+					Overview:      "No RSS entry",
+					AnimeEpisodes: "3-4",
+					ReleaseDate:   time.Date(2020, 2, 1, 0, 0, 0, 0, time.UTC),
+					Download:      SheetDownload{CRC32: "CCCCCCCC", NyaaURL: "https://nyaa.example/view/3"},
+				},
+				{
+					Arc:           "Romance Dawn",
+					Number:        1,
+					Title:         "Romance Dawn",
+					Overview:      "First episode",
+					AnimeEpisodes: "1-2",
+					ReleaseDate:   time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC),
+					Download:      SheetDownload{CRC32: "aaaaaaaa", NyaaURL: "https://nyaa.example/view/1"},
+				},
+			},
+		},
+		Nyaa: &fakeNyaa{
+			resolved: map[string]struct{ id, hash string }{
+				"https://nyaa.example/view/1": {id: "1", hash: hashRO1},
+				"https://nyaa.example/view/3": {id: "3", hash: hashRO2},
+				"https://nyaa.example/view/4": {id: "4", hash: hashOR1},
+			},
+		},
+		Torrents: &fakeTorrents{
+			seenURLs: seenURLs,
+			byHash: map[string]*TorrentInfo{
+				hashRO1: {
+					InfoHash: hashRO1,
+					Files:    []TorrentFile{{Index: 0, Name: "[One Pace][1] Romance Dawn 01 [AAAAAAAA].mkv", Size: 100}},
+					Trackers: []string{"udp://tracker-shared:80", "udp://tracker-torrent:80"},
+				},
+				hashRO1Ext: {
+					InfoHash: hashRO1Ext,
+					Files:    []TorrentFile{{Index: 0, Name: "[One Pace][1] Romance Dawn 01 - Extended Cut [BBBBBBBB].mkv", Size: 150}},
+					Trackers: []string{"udp://tracker-ext:80"},
+				},
+				hashRO2: {
+					InfoHash: hashRO2,
+					Files: []TorrentFile{
+						{Index: 0, Name: "README.txt", Size: 10},
+						{Index: 1, Name: "[One Pace][3-4] Romance Dawn 02 [CCCCCCCC].mkv", Size: 200},
+					},
+					Trackers: []string{"udp://tracker-ro2:80"},
+				},
+				hashOR1: {
+					InfoHash: hashOR1,
+					Files:    []TorrentFile{{Index: 0, Name: "[One Pace][5-6] Orange Town 01 [FFFFFFFF].mkv", Size: 300}},
+				},
+			},
+		},
+		RSS: &fakeRSS{idx: rssIdx},
+		Subtitles: &fakeSubtitles{
+			byID: map[string][]catalog.SubtitleRef{
+				"RO_1": {{ID: "RO_1_eng", Lang: "eng", Path: "static/RO_1_eng.srt"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	if summary.OnePaceEpisodes != 2 {
+		t.Fatalf("OnePaceEpisodes = %d, want 2", summary.OnePaceEpisodes)
+	}
+	if summary.KaiEpisodes != 1 {
+		t.Fatalf("KaiEpisodes = %d, want 1", summary.KaiEpisodes)
+	}
+	if summary.Episodes != 3 {
+		t.Fatalf("Episodes = %d, want 3", summary.Episodes)
+	}
+	if summary.ExtendedVariants != 1 {
+		t.Fatalf("ExtendedVariants = %d, want 1", summary.ExtendedVariants)
+	}
+	if summary.RSSEnriched != 1 {
+		t.Fatalf("RSSEnriched = %d, want 1", summary.RSSEnriched)
+	}
+	if summary.RemovedSubtitles != 1 {
+		t.Fatalf("RemovedSubtitles = %d, want 1", summary.RemovedSubtitles)
+	}
+	if summary.GeneratedAt != "2026-12-21T10:00:00Z" {
+		t.Fatalf("GeneratedAt = %q, want 2026-12-21T10:00:00Z", summary.GeneratedAt)
+	}
+
+	// Verify RSS torrent URL preferred first.
+	if got := seenURLs[hashRO1]; len(got) != 2 || got[0] != "https://rss.example/ro1.torrent" {
+		t.Fatalf("RO_1 downloadURLs = %v, want RSS URL first", got)
+	}
+
+	// Verify stale subtitle removed and active kept.
+	if _, err := os.Stat(filepath.Join(staticDir, "OLD_99_eng.srt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected OLD_99_eng.srt to be removed, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(staticDir, "RO_1_eng.srt")); err != nil {
+		t.Fatalf("expected RO_1_eng.srt to remain, err=%v", err)
+	}
+
+	// Round-trip data/index.json.
+	indexRaw, err := os.ReadFile(filepath.Join(dataDir, "data", "index.json"))
+	if err != nil {
+		t.Fatalf("read index.json: %v", err)
+	}
+	var idx catalog.Index
+	if err := json.Unmarshal(indexRaw, &idx); err != nil {
+		t.Fatalf("unmarshal index.json: %v", err)
+	}
+	if idx.SchemaVersion != 1 {
+		t.Fatalf("SchemaVersion = %d, want 1", idx.SchemaVersion)
+	}
+	if len(idx.Episodes) != 3 {
+		t.Fatalf("len(Episodes) = %d, want 3", len(idx.Episodes))
+	}
+
+	ro1 := idx.Episodes["RO_1"]
+	if len(ro1.Variants) != 2 {
+		t.Fatalf("RO_1 variants = %d, want 2", len(ro1.Variants))
+	}
+	if ro1.Variants[0].Variant != "regular" || ro1.Variants[0].Resolution != "1080p" {
+		t.Fatalf("unexpected RO_1 regular variant: %+v", ro1.Variants[0])
+	}
+	if len(ro1.Variants[0].Trackers) != 3 {
+		t.Fatalf("RO_1 regular trackers = %v, want 3 deduped trackers", ro1.Variants[0].Trackers)
+	}
+	if len(ro1.Variants[0].Subtitles) != 1 || ro1.Variants[0].Subtitles[0].Path != "static/RO_1_eng.srt" {
+		t.Fatalf("unexpected RO_1 subtitles: %+v", ro1.Variants[0].Subtitles)
+	}
+	if ro1.Variants[1].Variant != "extended" || ro1.Variants[1].InfoHash != hashRO1Ext {
+		t.Fatalf("unexpected RO_1 extended variant: %+v", ro1.Variants[1])
+	}
+	if len(ro1.Variants[1].Subtitles) != 1 {
+		t.Fatalf("expected extended variant to reuse regular subtitles, got %+v", ro1.Variants[1].Subtitles)
+	}
+
+	or1 := idx.Episodes["OR_1"]
+	if len(or1.Variants) != 1 || or1.Variants[0].Source != "kai" {
+		t.Fatalf("expected Kai to fill OR_1 gap, got %+v", or1)
+	}
+	// Crucial: Kai index 2 preserved despite placeholder at index 1!
+	if or1.Variants[0].FileIdx == nil || *or1.Variants[0].FileIdx != 2 {
+		t.Fatalf("Kai fileIdx = %v, want 2 (placeholder index preserved)", or1.Variants[0].FileIdx)
+	}
+
+	// Round-trip meta/series/onepace.json and check ordering.
+	metaRaw, err := os.ReadFile(filepath.Join(dataDir, "meta", "series", "onepace.json"))
+	if err != nil {
+		t.Fatalf("read meta/series/onepace.json: %v", err)
+	}
+	var meta catalog.MetaResponse
+	if err := json.Unmarshal(metaRaw, &meta); err != nil {
+		t.Fatalf("unmarshal meta: %v", err)
+	}
+	if meta.Meta.ID != "onepace" || meta.Meta.Name != "One Pace" {
+		t.Fatalf("unexpected series meta: %+v", meta.Meta)
+	}
+	wantIDs := []string{"RO_1", "RO_2", "OR_1"}
+	if len(meta.Meta.Videos) != len(wantIDs) {
+		t.Fatalf("len(Videos) = %d, want %d", len(meta.Meta.Videos), len(wantIDs))
+	}
+	for i, want := range wantIDs {
+		if meta.Meta.Videos[i].ID != want {
+			t.Fatalf("Videos[%d].ID = %q, want %q", i, meta.Meta.Videos[i].ID, want)
+		}
+	}
+	if meta.Meta.Videos[0].Season != 1 || meta.Meta.Videos[2].Season != 2 {
+		t.Fatalf("unexpected season ordering: %+v", meta.Meta.Videos)
+	}
+}
+
+func TestRunErrorsAndGracefulDegradation(t *testing.T) {
+	t.Run("unknown arc fails", func(t *testing.T) {
+		tmp := t.TempDir()
+		arcsPath, kaiPath := writeTestConfigs(t, tmp, KaiDataset{})
+		_, err := Run(context.Background(), ScrapeOptions{
+			DataDir:  filepath.Join(tmp, "out"),
+			ArcsPath: arcsPath,
+			KaiPath:  kaiPath,
+			Sheets: &fakeSheets{
+				episodes: []SheetEpisode{{Arc: "Unknown Arc", Number: 1}},
+			},
+			Nyaa:      &fakeNyaa{},
+			Torrents:  &fakeTorrents{},
+			Subtitles: &fakeSubtitles{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "unknown arc") {
+			t.Fatalf("expected unknown arc error, got %v", err)
+		}
+	})
+
+	t.Run("duplicate episode id fails", func(t *testing.T) {
+		tmp := t.TempDir()
+		arcsPath, kaiPath := writeTestConfigs(t, tmp, KaiDataset{})
+		const h = "1111111111111111111111111111111111111111"
+		_, err := Run(context.Background(), ScrapeOptions{
+			DataDir:  filepath.Join(tmp, "out"),
+			ArcsPath: arcsPath,
+			KaiPath:  kaiPath,
+			Sheets: &fakeSheets{
+				episodes: []SheetEpisode{
+					{Arc: "Romance Dawn", Number: 1, Download: SheetDownload{CRC32: "AAAAAAAA", NyaaURL: "https://nyaa.example/view/1"}},
+					{Arc: "Romance Dawn", Number: 1, Download: SheetDownload{CRC32: "AAAAAAAA", NyaaURL: "https://nyaa.example/view/1"}},
+				},
+			},
+			Nyaa: &fakeNyaa{
+				resolved: map[string]struct{ id, hash string }{
+					"https://nyaa.example/view/1": {id: "1", hash: h},
+				},
+			},
+			Torrents: &fakeTorrents{
+				byHash: map[string]*TorrentInfo{
+					h: {InfoHash: h, Files: []TorrentFile{{Index: 0, Name: "ep [AAAAAAAA].mkv", Size: 10}}},
+				},
+			},
+			Subtitles: &fakeSubtitles{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "duplicate episode id") {
+			t.Fatalf("expected duplicate episode id error, got %v", err)
+		}
+	})
+
+	t.Run("empty RSS index degrades gracefully", func(t *testing.T) {
+		tmp := t.TempDir()
+		arcsPath, kaiPath := writeTestConfigs(t, tmp, KaiDataset{})
+		const h = "1111111111111111111111111111111111111111"
+		summary, err := Run(context.Background(), ScrapeOptions{
+			DataDir:    filepath.Join(tmp, "out"),
+			ArcsPath:   arcsPath,
+			KaiPath:    kaiPath,
+			RSSEnabled: true,
+			RSS:        &fakeRSS{idx: NewRSSIndex()},
+			Sheets: &fakeSheets{
+				episodes: []SheetEpisode{
+					{Arc: "Romance Dawn", Number: 1, Title: "Ep 1", Download: SheetDownload{CRC32: "AAAAAAAA", NyaaURL: "https://nyaa.example/view/1"}},
+				},
+			},
+			Nyaa: &fakeNyaa{
+				resolved: map[string]struct{ id, hash string }{
+					"https://nyaa.example/view/1": {id: "1", hash: h},
+				},
+			},
+			Torrents: &fakeTorrents{
+				byHash: map[string]*TorrentInfo{
+					h: {InfoHash: h, Files: []TorrentFile{{Index: 0, Name: "ep [AAAAAAAA].mkv", Size: 10}}},
+				},
+			},
+			Subtitles: &fakeSubtitles{},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if summary.OnePaceEpisodes != 1 || summary.RSSEnriched != 0 || summary.ExtendedVariants != 0 {
+			t.Fatalf("unexpected summary: %+v", summary)
+		}
+	})
+
+	t.Run("extended cut fetch failure warns and preserves regular episode", func(t *testing.T) {
+		tmp := t.TempDir()
+		dataDir := filepath.Join(tmp, "out")
+		arcsPath, kaiPath := writeTestConfigs(t, tmp, KaiDataset{})
+		const (
+			hReg = "1111111111111111111111111111111111111111"
+			hExt = "2222222222222222222222222222222222222222"
+		)
+		rssIdx := NewRSSIndex()
+		rssIdx.ByEpisodeCut[EpisodeCutKey{Arc: "romance dawn", Episode: 1, Cut: "extended"}] = RSSItem{
+			InfoHash:      hExt,
+			CRC32:         "BBBBBBBB",
+			TorrentURL:    "https://rss.example/ext.torrent",
+			ArcTitle:      "Romance Dawn",
+			EpisodeNumber: 1,
+			Cut:           "extended",
+		}
+		summary, err := Run(context.Background(), ScrapeOptions{
+			DataDir:    dataDir,
+			ArcsPath:   arcsPath,
+			KaiPath:    kaiPath,
+			RSSEnabled: true,
+			RSS:        &fakeRSS{idx: rssIdx},
+			Sheets: &fakeSheets{
+				episodes: []SheetEpisode{
+					{Arc: "Romance Dawn", Number: 1, Title: "Ep 1", Download: SheetDownload{CRC32: "AAAAAAAA", NyaaURL: "https://nyaa.example/view/1"}},
+				},
+			},
+			Nyaa: &fakeNyaa{
+				resolved: map[string]struct{ id, hash string }{
+					"https://nyaa.example/view/1": {id: "1", hash: hReg},
+				},
+			},
+			Torrents: &fakeTorrents{
+				byHash: map[string]*TorrentInfo{
+					hReg: {InfoHash: hReg, Files: []TorrentFile{{Index: 0, Name: "ep [AAAAAAAA].mkv", Size: 10}}},
+				},
+				errByHash: map[string]error{
+					hExt: errors.New("ext torrent unavailable"),
+				},
+			},
+			Subtitles: &fakeSubtitles{},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if summary.OnePaceEpisodes != 1 || summary.ExtendedVariants != 0 {
+			t.Fatalf("unexpected summary: %+v", summary)
+		}
+		if len(summary.Warnings) == 0 {
+			t.Fatal("expected warning for failed extended cut fetch")
+		}
+		raw, err := os.ReadFile(filepath.Join(dataDir, "data", "index.json"))
+		if err != nil {
+			t.Fatalf("read index.json: %v", err)
+		}
+		var idx catalog.Index
+		if err := json.Unmarshal(raw, &idx); err != nil {
+			t.Fatalf("unmarshal index.json: %v", err)
+		}
+		if len(idx.Episodes["RO_1"].Variants) != 1 {
+			t.Fatalf("expected only regular variant, got %+v", idx.Episodes["RO_1"].Variants)
+		}
+	})
+}
