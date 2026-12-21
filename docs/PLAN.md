@@ -749,7 +749,7 @@ flowchart TD
 ## 7. Slice Completion Tracker
 
 - [x] **Slice 1.1** — Repository Scaffold, Shared Types & Core Primitives
-- [ ] **Slice 1.2** — Stateless Config Token & `ADDON_PASSWORD` Security Package
+- [x] **Slice 1.2** — Stateless Config Token & `ADDON_PASSWORD` Security Package
 - [ ] **Slice 2.1** — Google Sheets, Nyaa & Torrent Bencode Ingest
 - [ ] **Slice 2.2** — One Pace RSS Enrichment (`onepace.net/en/releases/rss.xml`)
 - [ ] **Slice 2.3** — Subtitles Converter, Kai Gap-Filler, `scrape` Runner & Parity Check
