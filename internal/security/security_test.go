@@ -305,6 +305,12 @@ func TestConfigCodec_DecodeSecurityFailures(t *testing.T) {
 	sigParts := strings.Split(encSignedTokA, ".")
 	tamperedSignedTok := "v1e." + encParts[1] + "." + sigParts[2]
 
+	// Non-canonical trailing padding bit flipped in 43-char HMAC signature.
+	const b64URLAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	lastIdx := strings.IndexByte(b64URLAlphabet, sigParts[2][len(sigParts[2])-1])
+	nonCanonSig := sigParts[2][:len(sigParts[2])-1] + string(b64URLAlphabet[lastIdx^0x01])
+	nonCanonSigTok := sigParts[0] + "." + sigParts[1] + "." + nonCanonSig
+
 	// Invalid JSON payload.
 	badJSONTok := "v1p." + base64.RawURLEncoding.EncodeToString([]byte(`{not-json`))
 
@@ -332,6 +338,7 @@ func TestConfigCodec_DecodeSecurityFailures(t *testing.T) {
 		{name: "wrong password signature on encrypted token", codec: encSignedB, token: encSignedTokA, wantErr: ErrInvalidSignature},
 		{name: "wrong password signature on plain token", codec: plainSignedB, token: plainSignedTokA, wantErr: ErrInvalidSignature},
 		{name: "tampered payload on signed token", codec: encSignedA, token: tamperedSignedTok, wantErr: ErrInvalidSignature},
+		{name: "non-canonical trailing signature bits", codec: encSignedA, token: nonCanonSigTok, wantErr: ErrInvalidSignature},
 		{name: "signed downgrade v1p to encrypted signed codec", codec: encSignedA, token: plainSignedTokA, wantErr: ErrInvalidToken},
 		{name: "invalid base64 body", codec: plainCodec, token: "v1p.!!!invalid!!!", wantErr: ErrInvalidToken},
 		{name: "invalid json", codec: plainCodec, token: badJSONTok, wantErr: ErrInvalidConfig},

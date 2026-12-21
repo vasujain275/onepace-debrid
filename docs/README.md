@@ -2,17 +2,17 @@
 
 ## Current Status
 
-**Slice 5.1 complete** — Repository scaffold, CLI entrypoint (`version`, `scrape`, `serve`), core `env` / `logging` / `catalog` contracts, seed JSON files, local tooling (`task templ`), stateless `internal/security` config tokens (AES-256-GCM + domain-separated HMAC-SHA256), the full `internal/scraper` pipeline (Live Parity v3 verified: 474 episodes — 472 One Pace + 2 Kai, 472/472 RSS-enriched, 12 Extended Cuts), the `internal/debrid` layer (`Provider`, `infoHash`-keyed TTL cache, 5-step `MatchFile`, TorBox REST v1 client with `requestdl?redirect=false`), the lock-free `atomic.Pointer` catalog snapshot `Store`, embedded `caching.mp4`, `internal/middleware`, the Stremio/Nuvio addon server (`internal/addon`), `cmd/onepace/api.go` (`TRUST_PROXY=true`, `RATE_LIMIT_PLAY_RPM=60`, `RATE_LIMIT_CONFIGURE_RPM=20`, `SIGHUP` reload, `30s` graceful shutdown), the One Piece Grand Line `templ` + vendored `htmx` configure UI (`internal/configure`, zero external CDNs), and packaging/CI (`Dockerfile` `17MB` / `6.852MiB` idle RSS, `.dockerignore`, `docker-compose.yaml`, `ci.yml`, hourly `scrape.yml`) are implemented. Only **Slice 5.2** (E2E acceptance test suite + final README/`QA-CHECKLIST.md`) remains **planned, not yet implemented**.
+**v1.0 complete (Slices 1.1–5.2)** — All 11 planned slices are implemented and verified: single Go `1.26.0` binary (`onepace` with `serve`, `scrape`, `version`), `chi/v5`, `templ v0.3.1118`, vendored `htmx v2.0.4`, zero database, zero Node/npm build, stateless `internal/security` config tokens (`v1e.` AES-256-GCM + domain-separated HMAC-SHA256 with strict base64 decoding), full `internal/scraper` pipeline (live parity: 474 episodes — 472 One Pace + 2 Kai, 472/472 RSS-enriched, 12 Extended Cuts, 21/21 Arabasta titles/overviews, 8/8 `WA_5..12`, 3 upstream CRC mismatch warnings: `SK_14`, `PEN_5`, `PH_13`), `internal/debrid` + TorBox REST v1 client, lock-free `atomic.Pointer` catalog `Store`, embedded `caching.mp4`, `internal/middleware`, Stremio/Nuvio addon endpoints (`internal/addon`), One Piece Grand Line configure UI (`internal/configure`, 5 crew medallions, desktop watermarks, Thousand Sunny crest, Wanted-poster `InstallCard`), `17 MB` non-root Docker image (`6.852 MiB` idle RSS), CI/hourly scrape workflows, compiled-router E2E suite (`internal/addon/e2e_test.go`, 7 `TestE2E*` functions (12 leaf cases)), live TorBox E2E verification, browser visual QA (desktop `1280×800` & mobile `375×812`), and final documentation.
+
+Real-device Stremio (Desktop/Android/Web/iOS) and Nuvio playback remain manual checks in [QA-CHECKLIST.md](./QA-CHECKLIST.md).
 
 ## Index
 
-- [PLAN.md](./PLAN.md) — Master implementation plan, shared contracts, orchestration protocol, and slice tracker.
+- [../README.md](../README.md) — User-facing overview, Stremio/Nuvio install (with double-config warning), Docker self-hosting, scraping, and credits.
+- [PLAN.md](./PLAN.md) — Master implementation plan, shared contracts, orchestration protocol, and slice tracker (11/11 `[x]`).
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Locked-in architectural decisions, request lifecycle, route table, and component status.
-- [SECURITY.md](./SECURITY.md) — Token wire format, `CONFIG_SECRET`, `ADDON_PASSWORD`, TorBox/cache isolation, and addon/configure HTTP controls.
+- [SECURITY.md](./SECURITY.md) — Token wire format, `CONFIG_SECRET`, `ADDON_PASSWORD` (strict base64 HMAC), TorBox CDN `?token=` live finding, redaction, and HTTP/container controls.
 - [DATA-PIPELINE.md](./DATA-PIPELINE.md) — End-to-end scraper pipeline, live-upstream fixes, invariants, failure modes, and Live Parity v3 status.
 - [OPERATIONS.md](./OPERATIONS.md) — `serve` & `scrape` environment variables, startup warnings, `SIGHUP` / `POST /admin/reload`, `task templ`, health check, Docker/Compose, GitHub Actions, and reverse-proxy HTTPS checklist.
-- [CODEMAP.md](./CODEMAP.md) — Package and file map covering implemented code through Slice 5.1 and planned Slice 5.2.
-
-## Planned Docs (Not Yet Created)
-
-- `QA-CHECKLIST.md` (Slice 5.2) — Manual Stremio and Nuvio smoke checks.
+- [CODEMAP.md](./CODEMAP.md) — Package and file map.
+- [QA-CHECKLIST.md](./QA-CHECKLIST.md) — Manual Stremio (Desktop/Android/Web/iOS) and Nuvio smoke checks.

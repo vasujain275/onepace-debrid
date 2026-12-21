@@ -24,7 +24,7 @@ func signPayload(key []byte, payloadPart string) string {
 }
 
 func verifyPayloadSignature(key []byte, payloadPart, sigB64 string) bool {
-	got, err := base64.RawURLEncoding.DecodeString(sigB64)
+	got, err := base64.RawURLEncoding.Strict().DecodeString(sigB64)
 	if err != nil {
 		return false
 	}

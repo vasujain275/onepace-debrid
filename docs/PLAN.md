@@ -758,7 +758,7 @@ flowchart TD
 - [x] **Slice 4.1** — `chi` Server, Middleware & Stremio/Nuvio Addon Endpoints
 - [x] **Slice 4.2** — One Piece-Themed `templ` + `htmx` Configure Web UI
 - [x] **Slice 5.1** — Multi-Stage Dockerfile, Compose & GitHub Actions Workflows
-- [ ] **Slice 5.2** — End-to-End Acceptance Verification, Docs Finalization & Release Readiness
+- [x] **Slice 5.2** — End-to-End Acceptance Verification, Docs Finalization & Release Readiness
 
 ---
 

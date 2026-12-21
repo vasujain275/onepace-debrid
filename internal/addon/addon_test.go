@@ -583,14 +583,36 @@ func TestPlayFlows(t *testing.T) {
 		}
 	})
 
-	t.Run("refuses download link containing api key", func(t *testing.T) {
-		e.debrid.dlURL = "https://cdn.torbox.example/video.mkv?token=" + apiKey
-		rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=regular", nil)
-		if rr.Code != http.StatusBadGateway {
-			t.Fatalf("status = %d, want 502", rr.Code)
+	t.Run("refuses requestdl and malformed download links", func(t *testing.T) {
+		badURLs := []string{
+			"",
+			"not-a-url",
+			"ftp://nexus-078.indi.tb-cdn.pw/abc/def",
+			"https://api.torbox.app/v1/api/torrents/requestdl?token=" + apiKey,
 		}
-		if strings.Contains(rr.Body.String(), apiKey) || rr.Header().Get("Location") != "" {
-			t.Fatalf("leaked key or location: loc=%q body=%q", rr.Header().Get("Location"), rr.Body.String())
+		for _, bad := range badURLs {
+			e.debrid.dlURL = bad
+			rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=regular", nil)
+			if rr.Code != http.StatusBadGateway {
+				t.Fatalf("url=%q status = %d, want 502", bad, rr.Code)
+			}
+			if strings.Contains(rr.Body.String(), apiKey) || rr.Header().Get("Location") != "" {
+				t.Fatalf("url=%q leaked key or location: loc=%q body=%q", bad, rr.Header().Get("Location"), rr.Body.String())
+			}
+		}
+	})
+
+	t.Run("allows TorBox CDN link with token without logging key", func(t *testing.T) {
+		e.debrid.dlURL = "https://nexus-078.indi.tb-cdn.pw/abc/def?token=" + apiKey
+		rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=regular", nil)
+		if rr.Code != http.StatusFound {
+			t.Fatalf("status = %d, want 302", rr.Code)
+		}
+		if loc := rr.Header().Get("Location"); loc != e.debrid.dlURL {
+			t.Fatalf("Location = %q, want %q", loc, e.debrid.dlURL)
+		}
+		if rr.Header().Get("Cache-Control") != "no-store" || rr.Header().Get("Referrer-Policy") != "no-referrer" {
+			t.Fatalf("missing security headers: cc=%q rp=%q", rr.Header().Get("Cache-Control"), rr.Header().Get("Referrer-Policy"))
 		}
 	})
 

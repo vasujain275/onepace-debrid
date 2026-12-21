@@ -216,8 +216,8 @@ func (s *Service) ResolvePlay(ctx context.Context, episodeID, variantName string
 		return "", err
 	}
 
-	if containsSecret(dlURL, cfg.TorBoxKey) {
-		return "", errors.New("addon: refused unsafe download link")
+	if err := validateDownloadURL(dlURL); err != nil {
+		return "", err
 	}
 
 	return dlURL, nil
@@ -458,20 +458,23 @@ func isTorrentReady(info debrid.TorrentInfo) bool {
 	return readyStates[strings.ToLower(strings.TrimSpace(info.DownloadState))]
 }
 
-func containsSecret(s, secret string) bool {
-	if secret == "" {
-		return false
+// validateDownloadURL ensures the upstream redirect targets an HTTP(S) host
+// and does not bounce back to the TorBox /requestdl API endpoint.
+// Query ?token= is permitted on TorBox's own CDN URL (confirmed live:
+// nexus-*.tb-cdn.pw returns 400 without ?token= and 206 with it); request logs,
+// error paths, and config tokens strictly redact secrets.
+func validateDownloadURL(dlURL string) error {
+	if strings.TrimSpace(dlURL) == "" {
+		return errors.New("addon: refused empty download link")
 	}
-	if strings.Contains(s, secret) {
-		return true
+	u, err := url.Parse(dlURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return errors.New("addon: refused invalid download link")
 	}
-	if esc := url.QueryEscape(secret); esc != secret && strings.Contains(s, esc) {
-		return true
+	if strings.Contains(strings.ToLower(u.Path), "/requestdl") {
+		return errors.New("addon: refused requestdl API download link")
 	}
-	if esc := url.PathEscape(secret); esc != secret && strings.Contains(s, esc) {
-		return true
-	}
-	return false
+	return nil
 }
 
 func scrubSecret(s, secret string) string {
