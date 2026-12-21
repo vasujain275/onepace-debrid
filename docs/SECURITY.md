@@ -6,7 +6,8 @@ This document distinguishes **implemented** security primitives from **planned**
 
 - **Implemented (Slice 1.1):** Log redaction helpers in [`internal/logging/redact.go`](../internal/logging/redact.go) (`RedactURL`, `RedactAuth`).
 - **Implemented (Slice 1.2):** Stateless config tokens, AES-256-GCM encryption, domain-separated HMAC-SHA256 signing, constant-time password verification, and masked edit views in [`internal/security/`](../internal/security/).
-- **Planned (Slices 3.1, 4.1, 4.2):** TorBox `requestdl?redirect=false` CDN redirect, global `infoHash`-keyed cache, HTTP `ADDON_PASSWORD` guards, `CONFIG_SECRET` startup warning, security headers, rate limiting, and request logging middleware.
+- **Implemented (Slice 3.1):** Debrid cache isolation and TorBox API-key scrubbing in [`internal/debrid/cache.go`](../internal/debrid/cache.go) and [`internal/debrid/torbox/client.go`](../internal/debrid/torbox/client.go) (`requestdl?redirect=false`, redirect suppression, `scrub()`, non-wrapping `wrapNetErr`).
+- **Planned (Slices 4.1, 4.2):** HTTP-layer `302` redirect handler for `/c/{token}/play/{episodeID}`, `ADDON_PASSWORD` HTTP route guards, `CONFIG_SECRET` startup warning, `no-store`/`no-referrer` headers, rate limiting, and redacted request logging middleware.
 
 ---
 
@@ -81,10 +82,19 @@ Source: [`internal/security/hmac.go`](../internal/security/hmac.go)
 
 ---
 
+## Debrid Client & Cache Isolation (Implemented)
+
+Sources: [`internal/debrid/cache.go`](../internal/debrid/cache.go), [`internal/debrid/torbox/client.go`](../internal/debrid/torbox/client.go)
+
+- **TorBox `requestdl` isolation:** `RequestDownloadLink` sends `redirect=false`, disables HTTP redirect following (`http.ErrUseLastResponse` on a shallow-copied client), and validates the returned JSON CDN URL before returning it so the user's `?token=...` query parameter is never forwarded on redirects.
+- **Error scrubbing & bounds:** `torbox.Client` enforces a `15s` request timeout and `16 MiB` response body cap. `scrub()` masks raw, query-escaped, and path-escaped API keys plus `logging.RedactAuth` patterns. `wrapNetErr` preserves only `context.Canceled`/`context.DeadlineExceeded` and formats other errors via `scrub()` without wrapping the underlying network error, preventing API keys from leaking through `url.Error` or error chains.
+- **Global cache isolation:** `debrid.Cache` is keyed solely by lowercase trimmed `infoHash` (never by API key), with default `5m` cached / `1m` uncached TTLs and a `4096`-entry cap using expired-then-oldest eviction.
+
+---
+
 ## Planned Security Controls (Not Yet Implemented)
 
-- **TorBox CDN redirect isolation (Slices 3.1 / 4.1):** Call TorBox `requestdl` with `redirect=false`, extract the temporary signed CDN URL from JSON, and respond `302` to that CDN URL so user TorBox API keys (`?token=...`) never leak into player `Location` headers or logs.
-- **Global cache isolation (Slice 3.1):** In-memory `checkcached` TTL cache keyed solely by `infoHash` (never by API key).
+- **HTTP-layer `302` redirect handler (Slice 4.1):** Mount `/c/{token}/play/{episodeID}` to call `torbox.Client.RequestDownloadLink` (`redirect=false` already implemented in Slice 3.1) and respond `302` to the signed CDN URL with `Cache-Control: no-store` so user TorBox API keys never leak into player `Location` headers or logs.
 - **HTTP `ADDON_PASSWORD` guards (Slices 4.1 / 4.2):**
   - Return `403` on bare `/stream/...` and `/catalog/...` routes and on unsigned/tampered `/c/{token}/...` requests.
   - Return `behaviorHints.configurationRequired: true` on bare `GET /manifest.json`.

@@ -1,6 +1,6 @@
 # Code Map — `onepace-debrid`
 
-> **Status:** Covers implemented packages through **Slice 2.3 (Phase 2 complete)**. Unbuilt slices are listed separately under [Planned Packages](#planned-packages-not-yet-implemented).
+> **Status:** Covers implemented packages through **Slice 3.1 (debrid layer complete)**. Unbuilt slices are listed separately under [Planned Packages](#planned-packages-not-yet-implemented).
 
 ## Repository Root
 
@@ -64,6 +64,22 @@
 | [`internal/scraper/runner.go`](../internal/scraper/runner.go) | End-to-end orchestrator (`Run`, `ScrapeOptions`, `ScrapeSummary`, `parseArcOrder`, extended cuts, Kai gap-fill, atomic `data/index.json` + `meta/series/onepace.json` writes). |
 | `internal/scraper/*_test.go` + `testdata/rss_sample.xml` | Unit tests for Sheets, Nyaa, torrent bencode, RSS, subtitles, Kai, and runner orchestration. |
 
+### `internal/debrid`
+
+| File | Responsibility & Key Symbols |
+|---|---|
+| [`internal/debrid/types.go`](../internal/debrid/types.go) | `Provider` interface, `SeedMode` (`1`/`2`/`3`), `CachedResult`, `TorrentFile`, `TorrentInfo`, sentinels (`ErrUnauthorized`, `ErrRateLimited`, `ErrNotCached`, `ErrNotReady`, `ErrFileNotFound`). |
+| [`internal/debrid/cache.go`](../internal/debrid/cache.go) | Thread-safe `Cache` keyed solely by lowercase `infoHash` (never API key); default `5m` cached / `1m` uncached TTLs, max `4096` entries with expired-then-oldest eviction. |
+| [`internal/debrid/matcher.go`](../internal/debrid/matcher.go) | 5-step `MatchFile` (`[CRC32]` → basename → unique `FileSize` → single-file → `FileIdx` bounds → `ErrFileNotFound`). |
+| [`internal/debrid/cache_test.go`](../internal/debrid/cache_test.go), [`internal/debrid/matcher_test.go`](../internal/debrid/matcher_test.go) | Unit tests for cache TTL/eviction/normalization and all `MatchFile` branches. |
+
+### `internal/debrid/torbox`
+
+| File | Responsibility & Key Symbols |
+|---|---|
+| [`internal/debrid/torbox/client.go`](../internal/debrid/torbox/client.go) | TorBox REST v1 `Client` (`VerifyKey`, `CheckCached` in batches of `100`, `ListTorrents`, `GetTorrent`, multipart `CreateTorrent` w/ `DOWNLOAD_NOT_CACHED`→`ErrNotCached`, `RequestDownloadLink` w/ `redirect=false` and redirect suppression, `15s` timeout, `16 MiB` response cap, `scrub()`, non-wrapping `wrapNetErr`). |
+| [`internal/debrid/torbox/client_test.go`](../internal/debrid/torbox/client_test.go) | `httptest` unit tests covering batching, error mapping, `redirect=false`, and zero API-key leakage. |
+
 ## Documentation (`docs/`)
 
 | File | Purpose |
@@ -71,7 +87,7 @@
 | [`docs/README.md`](./README.md) | Documentation index and current slice status. |
 | [`docs/PLAN.md`](./PLAN.md) | Master implementation plan, shared contracts, and slice completion tracker. |
 | [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md) | Architectural decisions and component status. |
-| [`docs/SECURITY.md`](./SECURITY.md) | Config token wire format, `CONFIG_SECRET`, `ADDON_PASSWORD`, and planned HTTP/debrid controls. |
+| [`docs/SECURITY.md`](./SECURITY.md) | Config token wire format, `CONFIG_SECRET`, `ADDON_PASSWORD`, TorBox/cache isolation, and planned HTTP controls. |
 | [`docs/DATA-PIPELINE.md`](./DATA-PIPELINE.md) | End-to-end scraper pipeline, invariants, failure modes, and parity status. |
 | [`docs/CODEMAP.md`](./CODEMAP.md) | This file. |
 
@@ -79,7 +95,6 @@
 
 | Slice | Path | Planned Role |
 |---|---|---|
-| 3.1 | `internal/debrid/`, `internal/debrid/torbox/` | `Provider` interface, `infoHash`-keyed TTL cache, 5-step `MatchFile`, TorBox REST v1 client (`requestdl?redirect=false`). |
 | 3.2 | `internal/catalog/store.go`, `internal/assets/` | Lock-free `atomic.Pointer` snapshot store and embedded `caching.mp4` status clip. |
 | 4.1 | `internal/middleware/`, `internal/addon/`, `cmd/onepace/api.go` | `chi` HTTP server, CORS, redacted request logger, rate limiter, Stremio/Nuvio endpoints, lazy `/play`, `SIGHUP` + `/admin/reload`. |
 | 4.2 | `internal/configure/` | One Piece `templ` + vendored `htmx` configure UI and embedded CSS/JS assets. |
