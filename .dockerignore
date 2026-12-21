@@ -1,0 +1,13 @@
+.git
+.github
+.env
+.env.*
+bin/
+cache/
+scripts/subtitles/
+docs/
+tmp/
+*.tmp
+*.log
+.DS_Store
+node_modules/

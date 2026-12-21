@@ -1,6 +1,6 @@
 # Operations — `onepace-debrid`
 
-> **Status:** Covers `onepace serve`, `onepace scrape`, and the Configure UI implemented through **Slice 4.2** (plus live-upstream scraper fix). Dockerfile/Compose/GitHub Actions (`Slice 5.1`) and E2E/QA checklists (`Slice 5.2`) are **planned, not yet implemented**.
+> **Status:** Covers `onepace serve`, `onepace scrape`, the Configure UI, Docker/Compose, and GitHub Actions workflows implemented through **Slice 5.1**. Only E2E acceptance tests and `docs/QA-CHECKLIST.md` (**Slice 5.2**) remain **planned, not yet implemented**.
 
 ## CLI Subcommands
 
@@ -105,7 +105,30 @@ After editing any file under `internal/configure/templates/*.templ`, regenerate 
 task templ   # runs: templ generate ./internal/configure/templates
 ```
 
+## Docker & Compose Deployment
+
+[`Dockerfile`](../Dockerfile) builds a static multi-stage image (`golang:1.26-alpine` → `alpine:3.21`, `CGO_ENABLED=0`, `ca-certificates`, non-root UID/GID `10001`). It omits `ffmpeg` and `GOOGLE_API_KEY`, exposes `8080`, defaults `HOST=0.0.0.0` / `PORT=8080` / `DATA_DIR=/app`, and defines a `HEALTHCHECK` against `/healthz`. Verified image size is **`17MB`** with **`6.852MiB`** idle RSS (474 episodes loaded).
+
+[`.dockerignore`](../.dockerignore) excludes `.git`, `.github`, `.env`, `.env.*`, `bin/`, `cache/`, `scripts/subtitles/`, `docs/`, `tmp/`, `*.tmp`, `*.log`, `.DS_Store`, and `node_modules/`.
+
+[`docker-compose.yaml`](../docker-compose.yaml) builds `onepace-debrid:local`, loads `.env` optionally (`required: false`), maps `8080:8080`, and includes commented `:ro` bind mounts for `data/`, `meta/`, `catalog/`, and `static/` for live reload without rebuilding.
+
+```sh
+docker compose up -d --build
+```
+
+## GitHub Actions Workflows
+
+- **[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)** (`permissions: contents: read`): runs on push to `main` and PRs. Installs `templ` `v0.3.1118` and verifies zero drift on `*_templ.go`, checks `gofmt`, runs `go vet ./...`, `go test -race ./...`, `CGO_ENABLED=0 go build`, and `docker build -t onepace-debrid:ci .`.
+- **[`.github/workflows/scrape.yml`](../.github/workflows/scrape.yml)** (`permissions: contents: write` — only here): runs hourly (`0 * * * *`) and on `workflow_dispatch`. Checks out `one-pace/one-pace-public-subtitles` with `persist-credentials: false`, sets up Go `1.26` and FFmpeg, caches `cache/`, runs `go run ./cmd/onepace scrape` using `secrets.GOOGLE_API_KEY`, commits only `data/`, `meta/`, `catalog/`, and `static/`, and optionally sends `POST $RELOAD_URL` with `Authorization: Bearer $ADMIN_RELOAD_TOKEN` when both `RELOAD_URL` and `ADMIN_RELOAD_TOKEN` secrets are set.
+
+## Reverse-Proxy HTTPS Checklist
+
+- Terminate TLS at your reverse proxy (Caddy/Nginx/Cloudflare/Fly) and set `PUBLIC_URL` (e.g. `https://onepace.example.com`) so subtitle URLs always use the canonical origin.
+- Keep `TRUST_PROXY=true` **only** behind a proxy that strips/overwrites client-supplied `X-Forwarded-*` headers; otherwise set `TRUST_PROXY=false` to prevent IP/host spoofing.
+- Generate and set `CONFIG_SECRET` via `openssl rand -base64 32` so config tokens use AES-256-GCM (`v1e.`) instead of unencrypted `v1p.` dev tokens.
+- Optionally set `ADDON_PASSWORD` to gate `/configure` generation and HMAC-sign `/c/{token}/*` routes, and `ADMIN_RELOAD_TOKEN` if using `scrape.yml`'s reload webhook.
+
 ## Planned Operations (Not Yet Implemented)
 
-- **Slice 5.1:** `Dockerfile`, `docker-compose.yaml`, `.github/workflows/ci.yml`, and hourly `.github/workflows/scrape.yml` (with optional `RELOAD_URL` + `ADMIN_RELOAD_TOKEN` webhook).
-- **Slice 5.2:** End-to-end verification suite and `docs/QA-CHECKLIST.md`.
+- **Slice 5.2:** End-to-end acceptance test suite and `docs/QA-CHECKLIST.md`.

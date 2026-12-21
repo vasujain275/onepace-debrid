@@ -1,6 +1,6 @@
 # Code Map — `onepace-debrid`
 
-> **Status:** Covers implemented packages through **Slice 4.2** and the live-upstream scraper fix. Unbuilt slices are listed separately under [Planned Packages](#planned-packages-not-yet-implemented).
+> **Status:** Covers implemented packages, Docker, and GitHub Actions workflows through **Slice 5.1**. Unbuilt items are listed separately under [Planned Packages](#planned-packages-not-yet-implemented).
 
 ## Repository Root
 
@@ -8,6 +8,8 @@
 |---|---|
 | `go.mod`, `go.sum` | Module `github.com/vasujain275/onepace-debrid` (Go `1.26.0`; `godotenv` `v1.5.1`, `github.com/a-h/templ` `v0.3.1118`, and `github.com/go-chi/chi/v5` `v5.5.0` direct). |
 | `Taskfile.yaml`, `.air.toml`, `.env.example`, `.gitignore` | Local task runner, live-reload config, env template, and ignore rules (`bin/`, `cache/`, `.env`, `scripts/subtitles/`). |
+| `Dockerfile`, `.dockerignore`, `docker-compose.yaml` | Multi-stage static image (`golang:1.26-alpine` → `alpine:3.21`, UID `10001`, `/healthz`, `17MB`), build exclusions, and Compose service definition. |
+| `.github/workflows/ci.yml`, `.github/workflows/scrape.yml` | CI verification (`contents: read`: `templ` drift, `gofmt`, `vet`, `-race`, build, Docker) and hourly catalog scrape (`contents: write`, FFmpeg, optional reload webhook). |
 | `config/arcs.json` | Seeded ordered arc-title → episode-ID-prefix map (37 arcs; JSON key order defines `season` numbers). |
 | `config/kai.json` | Seeded One Piece Kai batch dataset (83 entries; placeholder `"Natural Born King"` at index `66` preserves `fileIdx`). |
 | `catalog/series/seriesCatalog.json` | Seeded Stremio series catalog payload. |
@@ -130,12 +132,11 @@
 | [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md) | Architectural decisions, request lifecycle, route table, and component status. |
 | [`docs/SECURITY.md`](./SECURITY.md) | Config token wire format, `CONFIG_SECRET`, `ADDON_PASSWORD`, TorBox/cache isolation, addon & configure HTTP controls. |
 | [`docs/DATA-PIPELINE.md`](./DATA-PIPELINE.md) | End-to-end scraper pipeline, live-upstream fixes, invariants, failure modes, and Live Parity v3 results. |
-| [`docs/OPERATIONS.md`](./OPERATIONS.md) | Runtime env vars (`serve` & `scrape`), startup warnings, `SIGHUP` and `POST /admin/reload`, `task templ`, health check, and planned Docker/CI. |
+| [`docs/OPERATIONS.md`](./OPERATIONS.md) | Runtime env vars (`serve` & `scrape`), startup warnings, `SIGHUP` and `POST /admin/reload`, `task templ`, health check, Docker/Compose, GitHub Actions, and reverse-proxy HTTPS checklist. |
 | [`docs/CODEMAP.md`](./CODEMAP.md) | This file. |
 
 ## Planned Packages (Not Yet Implemented)
 
 | Slice | Path | Planned Role |
 |---|---|---|
-| 5.1 | `Dockerfile`, `docker-compose.yaml`, `.github/workflows/` | Multi-stage static image, compose setup, CI checks, and hourly scrape workflow. |
 | 5.2 | E2E tests, `docs/QA-CHECKLIST.md` | End-to-end acceptance suite and manual Stremio/Nuvio QA docs. |

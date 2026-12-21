@@ -1,0 +1,66 @@
+name: Scrape Catalog
+
+on:
+  schedule:
+    - cron: '0 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout subtitles
+        uses: actions/checkout@v4
+        with:
+          repository: one-pace/one-pace-public-subtitles
+          path: scripts/subtitles/main
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+
+      - name: Setup FFmpeg
+        uses: federicocarboni/setup-ffmpeg@v3
+
+      - name: Cache scraper state
+        uses: actions/cache@v4
+        with:
+          path: cache
+          key: scrape-cache-${{ github.run_id }}
+          restore-keys: |
+            scrape-cache-
+
+      - name: Run scraper
+        env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          SUBTITLES_DIR: ./scripts/subtitles/main/Release/Final Subs
+          RSS_ENABLED: 'true'
+        run: go run ./cmd/onepace scrape
+
+      - name: Commit updated artifacts
+        run: |
+          if [ -n "$(git status --porcelain -- data meta catalog static)" ]; then
+            for d in data meta catalog static; do
+              if [ -d "$d" ]; then git add "$d"; fi
+            done
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "chore(catalog): update scraped catalog artifacts"
+            git push
+          fi
+
+      - name: Trigger catalog reload
+        env:
+          RELOAD_URL: ${{ secrets.RELOAD_URL }}
+          ADMIN_RELOAD_TOKEN: ${{ secrets.ADMIN_RELOAD_TOKEN }}
+        run: |
+          if [ -n "$RELOAD_URL" ] && [ -n "$ADMIN_RELOAD_TOKEN" ]; then
+            curl -fsSL -X POST -H "Authorization: Bearer $ADMIN_RELOAD_TOKEN" "$RELOAD_URL"
+          fi
