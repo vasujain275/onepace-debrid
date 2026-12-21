@@ -1,0 +1,191 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	chimw "github.com/go-chi/chi/v5/middleware"
+	"github.com/vasujain275/onepace-debrid/internal/addon"
+	"github.com/vasujain275/onepace-debrid/internal/catalog"
+	"github.com/vasujain275/onepace-debrid/internal/debrid"
+	"github.com/vasujain275/onepace-debrid/internal/debrid/torbox"
+	"github.com/vasujain275/onepace-debrid/internal/env"
+	"github.com/vasujain275/onepace-debrid/internal/logging"
+	"github.com/vasujain275/onepace-debrid/internal/middleware"
+	"github.com/vasujain275/onepace-debrid/internal/security"
+)
+
+const (
+	defaultPort             = 8080
+	defaultCachedTTL        = 5 * time.Minute
+	defaultUncachedTTL      = time.Minute
+	defaultPlayRateLimitRPM = 30
+	defaultCacheMaxEntries  = 4096
+	serverReadHeaderTimeout = 10 * time.Second
+	serverWriteTimeout      = 30 * time.Second
+	serverIdleTimeout       = 120 * time.Second
+	serverShutdownTimeout   = 30 * time.Second
+)
+
+// Application holds the wired runtime dependencies for `onepace serve`.
+type Application struct {
+	Addr        string
+	DataDir     string
+	Logger      *slog.Logger
+	Store       *catalog.Store
+	Codec       *security.ConfigCodec
+	TorBox      *torbox.Client
+	Cache       *debrid.Cache
+	PlayLimiter *middleware.RateLimiter
+	Handler     *addon.Handler
+	Router      chi.Router
+}
+
+// NewApplication reads environment configuration and wires the addon HTTP server.
+func NewApplication(version string) (*Application, error) {
+	logLevel := env.GetString("LOG_LEVEL", "info")
+	logFormat := env.GetString("LOG_FORMAT", "json")
+	logger := logging.New(logLevel, logFormat, os.Stderr)
+
+	dataDir := env.GetString("DATA_DIR", ".")
+	port := env.GetInt("PORT", defaultPort)
+	host := env.GetString("HOST", "")
+	addr := fmt.Sprintf("%s:%d", host, port)
+
+	publicURL := env.GetString("PUBLIC_URL", "")
+	trustProxy := env.GetBool("TRUST_PROXY", false)
+	addonPassword := env.GetString("ADDON_PASSWORD", "")
+	adminReloadToken := env.GetString("ADMIN_RELOAD_TOKEN", "")
+	torboxBase := env.GetString("TORBOX_API_BASE", torbox.DefaultBaseURL)
+	cachedTTL := env.GetDuration("TORBOX_CACHE_TTL_CACHED", defaultCachedTTL)
+	uncachedTTL := env.GetDuration("TORBOX_CACHE_TTL_UNCACHED", defaultUncachedTTL)
+	playRPM := env.GetInt("RATE_LIMIT_PLAY_RPM", defaultPlayRateLimitRPM)
+
+	secret, err := security.ParseSecret(env.GetString("CONFIG_SECRET", ""))
+	if err != nil {
+		return nil, fmt.Errorf("parse CONFIG_SECRET: %w", err)
+	}
+	if len(secret) == 0 {
+		logger.Warn("CONFIG_SECRET is not set; using unencrypted v1p dev fallback for config tokens (do not use in production)")
+	}
+
+	codec, err := security.NewConfigCodec(secret, addonPassword)
+	if err != nil {
+		return nil, fmt.Errorf("init config codec: %w", err)
+	}
+
+	store := catalog.NewStore()
+	if err := store.Load(dataDir); err != nil {
+		return nil, fmt.Errorf("load catalog from %s: %w", dataDir, err)
+	}
+	epCount, loadedAt := store.Stats()
+	logger.Info("catalog loaded", "dataDir", dataDir, "episodes", epCount, "loadedAt", loadedAt.UTC().Format(time.RFC3339))
+
+	tbClient := torbox.NewClient(torboxBase)
+	cache := debrid.NewCache(cachedTTL, uncachedTTL, defaultCacheMaxEntries)
+	playLimiter := middleware.NewRateLimiter(playRPM, trustProxy)
+
+	svc := &addon.Service{
+		Store:   store,
+		Debrid:  tbClient,
+		Cache:   cache,
+		Codec:   codec,
+		Logger:  logger,
+		Version: version,
+	}
+
+	handler := &addon.Handler{
+		Service:          svc,
+		PublicURL:        publicURL,
+		TrustProxy:       trustProxy,
+		AdminReloadToken: adminReloadToken,
+		DataDir:          dataDir,
+		PlayLimiter:      playLimiter,
+	}
+
+	router := chi.NewRouter()
+	router.Use(chimw.Recoverer)
+	router.Use(middleware.CORS)
+	router.Use(middleware.RequestLogger(logger))
+	handler.Mount(router)
+
+	return &Application{
+		Addr:        addr,
+		DataDir:     dataDir,
+		Logger:      logger,
+		Store:       store,
+		Codec:       codec,
+		TorBox:      tbClient,
+		Cache:       cache,
+		PlayLimiter: playLimiter,
+		Handler:     handler,
+		Router:      router,
+	}, nil
+}
+
+// Run starts the HTTP server and handles SIGHUP catalog reloads and graceful shutdown.
+func (a *Application) Run(ctx context.Context) error {
+	if a.PlayLimiter != nil {
+		defer a.PlayLimiter.Stop()
+	}
+
+	srv := &http.Server{
+		Addr:              a.Addr,
+		Handler:           a.Router,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+		WriteTimeout:      serverWriteTimeout,
+		IdleTimeout:       serverIdleTimeout,
+	}
+
+	sighupCh := make(chan os.Signal, 1)
+	signal.Notify(sighupCh, syscall.SIGHUP)
+	defer signal.Stop(sighupCh)
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			select {
+			case <-sighupCh:
+				if err := a.Store.Load(a.DataDir); err != nil {
+					a.Logger.Error("SIGHUP catalog reload failed", "error", err.Error())
+					continue
+				}
+				epCount, loadedAt := a.Store.Stats()
+				a.Logger.Info("SIGHUP catalog reloaded", "episodes", epCount, "loadedAt", loadedAt.UTC().Format(time.RFC3339))
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	errCh := make(chan error, 1)
+	go func() {
+		a.Logger.Info("server listening", "addr", a.Addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		a.Logger.Info("shutting down server")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), serverShutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf("graceful shutdown: %w", err)
+		}
+		return nil
+	}
+}

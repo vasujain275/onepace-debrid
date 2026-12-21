@@ -7,7 +7,8 @@ This document distinguishes **implemented** security primitives from **planned**
 - **Implemented (Slice 1.1):** Log redaction helpers in [`internal/logging/redact.go`](../internal/logging/redact.go) (`RedactURL`, `RedactAuth`).
 - **Implemented (Slice 1.2):** Stateless config tokens, AES-256-GCM encryption, domain-separated HMAC-SHA256 signing, constant-time password verification, and masked edit views in [`internal/security/`](../internal/security/).
 - **Implemented (Slice 3.1):** Debrid cache isolation and TorBox API-key scrubbing in [`internal/debrid/cache.go`](../internal/debrid/cache.go) and [`internal/debrid/torbox/client.go`](../internal/debrid/torbox/client.go) (`requestdl?redirect=false`, redirect suppression, `scrub()`, non-wrapping `wrapNetErr`).
-- **Planned (Slices 4.1, 4.2):** HTTP-layer `302` redirect handler for `/c/{token}/play/{episodeID}`, `ADDON_PASSWORD` HTTP route guards, `CONFIG_SECRET` startup warning, `no-store`/`no-referrer` headers, rate limiting, and redacted request logging middleware.
+- **Implemented (Slice 4.1):** HTTP-layer controls in [`internal/middleware/`](../internal/middleware/), [`internal/addon/handler.go`](../internal/addon/handler.go), [`internal/addon/service.go`](../internal/addon/service.go), and [`cmd/onepace/api.go`](../cmd/onepace/api.go): `302` redirect handler for `/c/{token}/play/{episodeID}` with defensive secret-in-URL refusal, `ADDON_PASSWORD` guards on addon routes, constant-time Bearer auth on `POST /admin/reload`, `CONFIG_SECRET` startup warning, `NoStoreNoReferrer`, per-IP `/play` rate limiting, `ClientIP` proxy trust gate, `/static/*` traversal protection, and redacted request logging.
+- **Planned (Slice 4.2):** Configure UI routes (`/configure`, `/c/{token}/configure`, `POST /api/configure/verify`, `POST /api/configure/generate`), `ADDON_PASSWORD` HTTP `401` enforcement on `/api/configure/generate`, `NoStoreNoReferrer` on configure responses, and `RATE_LIMIT_CONFIGURE_RPM` limiting.
 
 ---
 
@@ -56,7 +57,7 @@ openssl rand -base64 32
 
 - `ParseSecret(b64)` trims whitespace and decodes standard padded base64 (`base64.StdEncoding`) to exactly 32 bytes. Empty/whitespace-only input returns `nil, nil` (plaintext `v1p.` mode).
 - `NewConfigCodec(secret, addonPassword)` accepts only 0- or 32-byte keys (defensively copies the key slice) and returns `ErrInvalidSecret` otherwise.
-- `ConfigCodec.Encrypted()` reports whether AES-256-GCM mode is active (used for the planned startup warning when unset).
+- `ConfigCodec.Encrypted()` reports whether AES-256-GCM mode is active (used for the startup `WARN` log in `cmd/onepace/api.go` when unset).
 - v1 uses a single `CONFIG_SECRET` with no rotation ring; rotating it invalidates existing `v1e.` tokens.
 
 ---
@@ -92,12 +93,25 @@ Sources: [`internal/debrid/cache.go`](../internal/debrid/cache.go), [`internal/d
 
 ---
 
+## Implemented HTTP Security Controls (Slice 4.1)
+
+Sources: [`internal/middleware/`](../internal/middleware/), [`internal/addon/`](../internal/addon/), [`cmd/onepace/api.go`](../cmd/onepace/api.go)
+
+- **Redirect isolation & defensive URL check on `/c/{token}/play/{episodeID}`:** Calls `RequestDownloadLink` (`redirect=false`), verifies the returned URL does not contain the user's TorBox API key (raw, query-escaped, or path-escaped — refuses with `502` if matched), and responds `302` with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. Upstream error messages logged by `service.go` and `handler.go` are passed through `scrubSecret`.
+- **Addon `ADDON_PASSWORD` guards:**
+  - Rejects invalid or unsigned `/c/{token}/...` requests with `403`.
+  - Returns `403` on unprefixed `/catalog/...`, `/meta/...`, and `/stream/...` routes when `ADDON_PASSWORD` is set.
+  - Returns `behaviorHints.configurationRequired: true` on bare `GET /manifest.json` when `ADDON_PASSWORD` is set.
+- **Admin reload auth:** `POST /admin/reload` returns `404` when `ADMIN_RELOAD_TOKEN` is unset and checks `Authorization: Bearer <token>` with `subtle.ConstantTimeCompare` (`401` on mismatch).
+- **Startup warning:** `NewApplication` logs a loud `WARN` when `CONFIG_SECRET` is unset (`v1p.` dev fallback).
+- **Log redaction:** `middleware.RequestLogger` passes `r.URL.RequestURI()` through `logging.RedactURL` and never logs raw tokens, query strings, or `Authorization` headers.
+- **Headers & throttling:** `middleware.NoStoreNoReferrer` sets `Cache-Control: no-store` and `Referrer-Policy: no-referrer` on `/c/{token}/play/{episodeID}`. `middleware.RateLimiter` enforces a per-IP token bucket (`RATE_LIMIT_PLAY_RPM`, code default `30`, returning `429` with `Retry-After: 60`) with idle bucket cleanup and `Stop()` on shutdown. `middleware.ClientIP` ignores `X-Forwarded-For` / `X-Real-IP` unless `TRUST_PROXY=true` (code default `false`).
+- **Static path confinement:** `/static/*` normalizes paths with `filepath.Clean` + `filepath.Abs` and verifies the target resides strictly under `<DATA_DIR>/static/`, blocking traversal and directory listings.
+
 ## Planned Security Controls (Not Yet Implemented)
 
-- **HTTP-layer `302` redirect handler (Slice 4.1):** Mount `/c/{token}/play/{episodeID}` to call `torbox.Client.RequestDownloadLink` (`redirect=false` already implemented in Slice 3.1) and respond `302` to the signed CDN URL with `Cache-Control: no-store` so user TorBox API keys never leak into player `Location` headers or logs.
-- **HTTP `ADDON_PASSWORD` guards (Slices 4.1 / 4.2):**
-  - Return `403` on bare `/stream/...` and `/catalog/...` routes and on unsigned/tampered `/c/{token}/...` requests.
-  - Return `behaviorHints.configurationRequired: true` on bare `GET /manifest.json`.
-  - Return `401` on `POST /api/configure/generate` when password is missing or invalid.
-- **Startup warning (Slice 4.1):** Log a loud warning when `CONFIG_SECRET` is unset (`!codec.Encrypted()`).
-- **Response headers & throttling (Slices 4.1 / 4.2):** `Cache-Control: no-store` and `Referrer-Policy: no-referrer` on configure routes, per-IP rate limiting on `/api/configure/*` and `/c/*/play/*`, and redacted `slog` request logging middleware.
+- **Configure UI routes (Slice 4.2):**
+  - Return `401` on `POST /api/configure/generate` when `ADDON_PASSWORD` is set and missing or invalid.
+  - Apply `middleware.NoStoreNoReferrer` on `/configure`, `/c/{token}/configure`, and `/api/configure/*`.
+  - Apply per-IP rate limiting (`RATE_LIMIT_CONFIGURE_RPM`) on `/api/configure/*`.
+  - Use `DecodeForEdit(token)` on `/c/{token}/configure` so raw TorBox keys and `ADDON_PASSWORD` are never pre-filled or leaked.

@@ -1,0 +1,721 @@
+package addon_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/vasujain275/onepace-debrid/internal/addon"
+	"github.com/vasujain275/onepace-debrid/internal/assets"
+	"github.com/vasujain275/onepace-debrid/internal/catalog"
+	"github.com/vasujain275/onepace-debrid/internal/debrid"
+	"github.com/vasujain275/onepace-debrid/internal/logging"
+	"github.com/vasujain275/onepace-debrid/internal/middleware"
+	"github.com/vasujain275/onepace-debrid/internal/security"
+)
+
+type fakeDebrid struct {
+	mu sync.Mutex
+
+	cachedMap   map[string]debrid.CachedResult
+	checkErr    error
+	checkCalls  int
+	torrents    []debrid.TorrentInfo
+	listErr     error
+	createResp  *debrid.TorrentInfo
+	createErr   error
+	createCalls int
+	getResp     *debrid.TorrentInfo
+	getErr      error
+	dlURL       string
+	dlErr       error
+}
+
+func (f *fakeDebrid) Name() string { return "fake" }
+
+func (f *fakeDebrid) VerifyKey(context.Context, string) error { return nil }
+
+func (f *fakeDebrid) CheckCached(_ context.Context, _ string, hashes []string) (map[string]debrid.CachedResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.checkCalls++
+	if f.checkErr != nil {
+		return nil, f.checkErr
+	}
+	out := make(map[string]debrid.CachedResult, len(hashes))
+	for _, h := range hashes {
+		if res, ok := f.cachedMap[strings.ToLower(h)]; ok {
+			out[strings.ToLower(h)] = res
+		} else {
+			out[strings.ToLower(h)] = debrid.CachedResult{InfoHash: strings.ToLower(h), Cached: false}
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeDebrid) ListTorrents(context.Context, string) ([]debrid.TorrentInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	cp := make([]debrid.TorrentInfo, len(f.torrents))
+	copy(cp, f.torrents)
+	return cp, nil
+}
+
+func (f *fakeDebrid) GetTorrent(context.Context, string, int) (*debrid.TorrentInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	if f.getResp == nil {
+		return nil, errors.New("not found")
+	}
+	cp := *f.getResp
+	return &cp, nil
+}
+
+func (f *fakeDebrid) CreateTorrent(_ context.Context, _ string, _ string, _ debrid.SeedMode, _ bool) (*debrid.TorrentInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createCalls++
+	if f.createErr != nil {
+		return nil, f.createErr
+	}
+	if f.createResp == nil {
+		return nil, errors.New("empty create response")
+	}
+	cp := *f.createResp
+	return &cp, nil
+}
+
+func (f *fakeDebrid) RequestDownloadLink(context.Context, string, int, int, string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.dlErr != nil {
+		return "", f.dlErr
+	}
+	return f.dlURL, nil
+}
+
+type testEnv struct {
+	dataDir string
+	store   *catalog.Store
+	codec   *security.ConfigCodec
+	debrid  *fakeDebrid
+	cache   *debrid.Cache
+	logBuf  *bytes.Buffer
+	handler *addon.Handler
+	router  chi.Router
+	limiter *middleware.RateLimiter
+}
+
+func intPtr(v int) *int { return &v }
+
+func writeFixture(t *testing.T, dataDir string, epTitle string) {
+	t.Helper()
+	mustWrite := func(rel string, v any) {
+		p := filepath.Join(dataDir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", rel, err)
+		}
+		if err := os.WriteFile(p, b, 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	mustWrite("catalog/series/seriesCatalog.json", catalog.CatalogResponse{
+		Metas: []catalog.CatalogItem{
+			{Type: "series", ID: "onepace", Name: "One Pace", Genres: []string{"Anime", "Adventure"}},
+			{Type: "series", ID: "other", Name: "Other Show", Genres: []string{"Drama"}},
+		},
+	})
+	mustWrite("meta/series/onepace.json", catalog.MetaResponse{
+		Meta: catalog.Meta{
+			ID:   "onepace",
+			Type: "series",
+			Name: "One Pace",
+			Videos: []catalog.Video{
+				{Season: 1, Episode: 1, ID: "onepace:1:1", Title: epTitle},
+			},
+		},
+	})
+	mustWrite("data/index.json", catalog.Index{
+		SchemaVersion: 1,
+		GeneratedAt:   "2026-01-01T00:00:00Z",
+		Episodes: map[string]catalog.EpisodeEntry{
+			"onepace:1:1": {
+				ID:            "onepace:1:1",
+				Season:        1,
+				Episode:       1,
+				Arc:           "Romance Dawn",
+				Title:         epTitle,
+				MangaChapters: "1-2",
+				Variants: []catalog.StreamVariant{
+					{
+						Variant:     "extended",
+						Source:      "onepace",
+						InfoHash:    "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+						FileIdx:     intPtr(1),
+						FileName:    "[One Pace][1-2] Romance Dawn 01 Extended [1080p][DEADBEEF].mkv",
+						CRC32:       "DEADBEEF",
+						FileSize:    1500 * 1024 * 1024,
+						Resolution:  "1080p",
+						AudioTracks: []string{"ja"},
+						Trackers:    []string{"udp://tracker.example:6969/announce"},
+					},
+					{
+						Variant:     "regular",
+						Source:      "onepace",
+						InfoHash:    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+						FileIdx:     intPtr(0),
+						FileName:    "[One Pace][1-2] Romance Dawn 01 [1080p][CAFEBABE].mkv",
+						CRC32:       "CAFEBABE",
+						FileSize:    420 * 1024 * 1024,
+						Resolution:  "1080p",
+						AudioTracks: []string{"ja", "en"},
+						Trackers:    []string{"udp://tracker.example:6969/announce"},
+						Subtitles: []catalog.SubtitleRef{
+							{ID: "en-1", Lang: "eng", Path: "static/subs/ep1.srt"},
+						},
+					},
+				},
+			},
+			"onepace:2:1": {
+				ID:      "onepace:2:1",
+				Season:  2,
+				Episode: 1,
+				Arc:     "Kai Arc",
+				Title:   "Kai Episode 1",
+				Variants: []catalog.StreamVariant{
+					{
+						Variant:    "regular",
+						Source:     "kai",
+						InfoHash:   "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+						FileIdx:    intPtr(0),
+						FileName:   "One Piece Kai 01.mkv",
+						FileSize:   900 * 1024 * 1024,
+						Resolution: "720p",
+					},
+				},
+			},
+		},
+	})
+
+	subPath := filepath.Join(dataDir, "static", "subs", "ep1.srt")
+	if err := os.MkdirAll(filepath.Dir(subPath), 0o755); err != nil {
+		t.Fatalf("mkdir subs: %v", err)
+	}
+	if err := os.WriteFile(subPath, []byte("1\n00:00:00,000 --> 00:00:02,000\nHello\n"), 0o644); err != nil {
+		t.Fatalf("write sub: %v", err)
+	}
+}
+
+func newTestEnv(t *testing.T, password, publicURL, adminToken string, trustProxy bool, playRPM int) *testEnv {
+	t.Helper()
+	dataDir := t.TempDir()
+	writeFixture(t, dataDir, "Romance Dawn 01")
+
+	store := catalog.NewStore()
+	if err := store.Load(dataDir); err != nil {
+		t.Fatalf("load store: %v", err)
+	}
+
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		t.Fatalf("rand secret: %v", err)
+	}
+	codec, err := security.NewConfigCodec(secret, password)
+	if err != nil {
+		t.Fatalf("new codec: %v", err)
+	}
+
+	logBuf := &bytes.Buffer{}
+	logger := logging.New("debug", "json", logBuf)
+	fake := &fakeDebrid{cachedMap: map[string]debrid.CachedResult{}}
+	cache := debrid.NewCache(5*time.Minute, time.Minute, 128)
+	limiter := middleware.NewRateLimiter(playRPM, trustProxy)
+	t.Cleanup(limiter.Stop)
+
+	svc := &addon.Service{
+		Store:   store,
+		Debrid:  fake,
+		Cache:   cache,
+		Codec:   codec,
+		Logger:  logger,
+		Version: "dev",
+	}
+	h := &addon.Handler{
+		Service:          svc,
+		PublicURL:        publicURL,
+		TrustProxy:       trustProxy,
+		AdminReloadToken: adminToken,
+		DataDir:          dataDir,
+		PlayLimiter:      limiter,
+	}
+
+	r := chi.NewRouter()
+	r.Use(middleware.CORS)
+	r.Use(middleware.RequestLogger(logger))
+	h.Mount(r)
+
+	return &testEnv{
+		dataDir: dataDir,
+		store:   store,
+		codec:   codec,
+		debrid:  fake,
+		cache:   cache,
+		logBuf:  logBuf,
+		handler: h,
+		router:  r,
+		limiter: limiter,
+	}
+}
+
+func doReq(r http.Handler, method, target string, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, nil)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+	return rr
+}
+
+func TestManifest(t *testing.T) {
+	t.Run("no password", func(t *testing.T) {
+		e := newTestEnv(t, "", "https://addon.example", "", false, 60)
+		rr := doReq(e.router, http.MethodGet, "/manifest.json", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rr.Code)
+		}
+		var m addon.Manifest
+		if err := json.Unmarshal(rr.Body.Bytes(), &m); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if m.ID != addon.ManifestID || m.Version != "1.0.0" {
+			t.Fatalf("unexpected manifest id/version: %q / %q", m.ID, m.Version)
+		}
+		if !m.BehaviorHints.Configurable || m.BehaviorHints.ConfigurationRequired {
+			t.Fatalf("unexpected behaviorHints: %+v", m.BehaviorHints)
+		}
+	})
+
+	t.Run("with password bare vs signed token", func(t *testing.T) {
+		e := newTestEnv(t, "s3cr3t", "https://addon.example", "", false, 60)
+
+		rr := doReq(e.router, http.MethodGet, "/manifest.json", nil)
+		var bare addon.Manifest
+		if err := json.Unmarshal(rr.Body.Bytes(), &bare); err != nil {
+			t.Fatalf("decode bare: %v", err)
+		}
+		if !bare.BehaviorHints.ConfigurationRequired {
+			t.Fatalf("expected configurationRequired=true on bare manifest")
+		}
+
+		tok, err := e.codec.Encode(security.DefaultUserConfig())
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		rr = doReq(e.router, http.MethodGet, "/c/"+tok+"/manifest.json", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("signed manifest status = %d, want 200", rr.Code)
+		}
+		var signed addon.Manifest
+		if err := json.Unmarshal(rr.Body.Bytes(), &signed); err != nil {
+			t.Fatalf("decode signed: %v", err)
+		}
+		if signed.BehaviorHints.ConfigurationRequired {
+			t.Fatalf("expected configurationRequired=false on signed manifest")
+		}
+	})
+}
+
+func TestCatalogAndMeta(t *testing.T) {
+	e := newTestEnv(t, "", "", "", false, 60)
+
+	rr := doReq(e.router, http.MethodGet, "/catalog/series/seriesCatalog.json", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("catalog status = %d", rr.Code)
+	}
+	var cat catalog.CatalogResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &cat); err != nil {
+		t.Fatalf("decode catalog: %v", err)
+	}
+	if len(cat.Metas) != 2 {
+		t.Fatalf("len(metas) = %d, want 2", len(cat.Metas))
+	}
+
+	rr = doReq(e.router, http.MethodGet, "/catalog/series/seriesCatalog/search=one%20pace.json", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("search status = %d", rr.Code)
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &cat); err != nil {
+		t.Fatalf("decode search: %v", err)
+	}
+	if len(cat.Metas) != 1 || cat.Metas[0].ID != "onepace" {
+		t.Fatalf("unexpected search results: %+v", cat.Metas)
+	}
+
+	rr = doReq(e.router, http.MethodGet, "/meta/series/onepace.json", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("meta status = %d", rr.Code)
+	}
+	var meta catalog.MetaResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &meta); err != nil {
+		t.Fatalf("decode meta: %v", err)
+	}
+	if meta.Meta.ID != "onepace" || len(meta.Meta.Videos) != 1 {
+		t.Fatalf("unexpected meta: %+v", meta.Meta)
+	}
+}
+
+func TestStreamsMatrix(t *testing.T) {
+	const apiKey = "tb_super_secret_key_12345"
+	e := newTestEnv(t, "", "", "", true, 60)
+
+	t.Run("keyless P2P with derived host", func(t *testing.T) {
+		rr := doReq(e.router, http.MethodGet, "/stream/series/onepace:1:1.json", map[string]string{
+			"X-Forwarded-Proto": "https",
+			"X-Forwarded-Host":  "derived.example.org",
+		})
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d", rr.Code)
+		}
+		var resp addon.StreamResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(resp.Streams) != 2 {
+			t.Fatalf("len(streams) = %d, want 2", len(resp.Streams))
+		}
+		// Regular must come before Extended.
+		if !strings.Contains(resp.Streams[0].Title, "Dual Audio") {
+			t.Fatalf("first stream should be regular dual audio, got %q", resp.Streams[0].Title)
+		}
+		if !strings.Contains(resp.Streams[1].Title, "Extended Cut") {
+			t.Fatalf("second stream should be extended cut, got %q", resp.Streams[1].Title)
+		}
+		if len(resp.Streams[0].Subtitles) != 1 || resp.Streams[0].Subtitles[0].URL != "https://derived.example.org/static/subs/ep1.srt" {
+			t.Fatalf("unexpected subtitle URL: %+v", resp.Streams[0].Subtitles)
+		}
+		if resp.Streams[0].InfoHash == "" || len(resp.Streams[0].Sources) != 1 {
+			t.Fatalf("expected P2P infoHash and sources, got %+v", resp.Streams[0])
+		}
+	})
+
+	t.Run("torbox cached and uncached filtering", func(t *testing.T) {
+		e.handler.PublicURL = "https://pub.example"
+		e.debrid.cachedMap = map[string]debrid.CachedResult{
+			"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {InfoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Cached: true},
+			"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {InfoHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Cached: false},
+		}
+
+		// AllowUncached=false -> only cached regular stream
+		tokNoUncached, _ := e.codec.Encode(security.UserConfig{
+			Version: 1, TorBoxKey: apiKey, AllowUncached: false, P2PFallback: false, Seed: security.SeedAuto,
+		})
+		rr := doReq(e.router, http.MethodGet, "/c/"+tokNoUncached+"/stream/series/onepace:1:1.json", nil)
+		var resp addon.StreamResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(resp.Streams) != 1 || !strings.HasPrefix(resp.Streams[0].Name, "[TB+]") {
+			t.Fatalf("expected single [TB+] stream, got %+v", resp.Streams)
+		}
+		if !strings.HasPrefix(resp.Streams[0].URL, "https://pub.example/c/"+tokNoUncached+"/play/onepace:1:1?variant=regular") {
+			t.Fatalf("unexpected play URL: %q", resp.Streams[0].URL)
+		}
+		if strings.Contains(rr.Body.String(), apiKey) {
+			t.Fatalf("API key leaked in stream response")
+		}
+
+		// AllowUncached=true -> both [TB+] and [TB DL]
+		tokAllow, _ := e.codec.Encode(security.UserConfig{
+			Version: 1, TorBoxKey: apiKey, AllowUncached: true, P2PFallback: false, Seed: security.SeedAuto,
+		})
+		rr = doReq(e.router, http.MethodGet, "/c/"+tokAllow+"/stream/series/onepace:1:1.json", nil)
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(resp.Streams) != 2 || !strings.HasPrefix(resp.Streams[1].Name, "[TB DL]") {
+			t.Fatalf("expected [TB+] and [TB DL], got %+v", resp.Streams)
+		}
+
+		// Kai badge check
+		e.debrid.cachedMap["cccccccccccccccccccccccccccccccccccccccc"] = debrid.CachedResult{
+			InfoHash: "cccccccccccccccccccccccccccccccccccccccc", Cached: true,
+		}
+		rr = doReq(e.router, http.MethodGet, "/c/"+tokNoUncached+"/stream/series/onepace:2:1.json", nil)
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode kai: %v", err)
+		}
+		if len(resp.Streams) != 1 || !strings.Contains(resp.Streams[0].Title, "One Piece Kai (Hardcoded Sub)") {
+			t.Fatalf("expected Kai badge, got %+v", resp.Streams)
+		}
+	})
+
+	t.Run("torbox checkcached error fallback", func(t *testing.T) {
+		e2 := newTestEnv(t, "", "https://pub.example", "", false, 60)
+		e2.debrid.checkErr = errors.New("upstream boom Bearer " + apiKey)
+
+		tokP2P, _ := e2.codec.Encode(security.UserConfig{
+			Version: 1, TorBoxKey: apiKey, AllowUncached: false, P2PFallback: true, Seed: security.SeedAuto,
+		})
+		rr := doReq(e2.router, http.MethodGet, "/c/"+tokP2P+"/stream/series/onepace:1:1.json", nil)
+		var resp addon.StreamResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		hasP2P := false
+		for _, st := range resp.Streams {
+			if st.InfoHash != "" {
+				hasP2P = true
+			}
+		}
+		if !hasP2P {
+			t.Fatalf("expected P2P fallback stream on checkcached error, got %+v", resp.Streams)
+		}
+
+		tokNoP2P, _ := e2.codec.Encode(security.UserConfig{
+			Version: 1, TorBoxKey: apiKey, AllowUncached: false, P2PFallback: false, Seed: security.SeedAuto,
+		})
+		rr = doReq(e2.router, http.MethodGet, "/c/"+tokNoP2P+"/stream/series/onepace:1:1.json", nil)
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode no p2p: %v", err)
+		}
+		if len(resp.Streams) == 0 || !strings.HasPrefix(resp.Streams[0].Name, "[TB?]") {
+			t.Fatalf("expected [TB?] stream on error without P2P, got %+v", resp.Streams)
+		}
+
+		logs := e2.logBuf.String()
+		if strings.Contains(logs, apiKey) || strings.Contains(logs, tokP2P) || strings.Contains(logs, tokNoP2P) {
+			t.Fatalf("secret leaked in logs: %s", logs)
+		}
+	})
+}
+
+func TestPlayFlows(t *testing.T) {
+	const apiKey = "tb_play_secret_xyz987"
+	e := newTestEnv(t, "pw", "https://addon.example", "", false, 60)
+
+	tokKey, _ := e.codec.Encode(security.UserConfig{
+		Version: 1, TorBoxKey: apiKey, AllowUncached: true, Seed: security.SeedAuto,
+	})
+	tokKeyless, _ := e.codec.Encode(security.UserConfig{
+		Version: 1, AllowUncached: true, P2PFallback: true, Seed: security.SeedAuto,
+	})
+
+	t.Run("unprefixed blocked when password set", func(t *testing.T) {
+		rr := doReq(e.router, http.MethodGet, "/stream/series/onepace:1:1.json", nil)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rr.Code)
+		}
+	})
+
+	t.Run("invalid token returns 403", func(t *testing.T) {
+		rr := doReq(e.router, http.MethodGet, "/c/bad.token.sig/play/onepace:1:1", nil)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rr.Code)
+		}
+	})
+
+	t.Run("keyless play returns 400", func(t *testing.T) {
+		rr := doReq(e.router, http.MethodGet, "/c/"+tokKeyless+"/play/onepace:1:1", nil)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", rr.Code)
+		}
+	})
+
+	t.Run("missing variant returns 404", func(t *testing.T) {
+		rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=nope", nil)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", rr.Code)
+		}
+	})
+
+	t.Run("existing torrent reused and redirects to signed CDN URL", func(t *testing.T) {
+		e.debrid.createCalls = 0
+		e.debrid.torrents = []debrid.TorrentInfo{
+			{ID: 42, Hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		}
+		e.debrid.getResp = &debrid.TorrentInfo{
+			ID:            42,
+			Hash:          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			Progress:      1.0,
+			DownloadState: "completed",
+			Files: []debrid.TorrentFile{
+				{ID: 7, Name: "[One Pace][1-2] Romance Dawn 01 [1080p][CAFEBABE].mkv", Size: 420 * 1024 * 1024},
+			},
+		}
+		e.debrid.dlURL = "https://cdn.torbox.example/signed/video.mkv?exp=999&sig=abc"
+
+		rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=regular", nil)
+		if rr.Code != http.StatusFound {
+			t.Fatalf("status = %d, want 302", rr.Code)
+		}
+		if loc := rr.Header().Get("Location"); loc != e.debrid.dlURL || strings.Contains(loc, apiKey) {
+			t.Fatalf("bad Location: %q", loc)
+		}
+		if rr.Header().Get("Cache-Control") != "no-store" || rr.Header().Get("Referrer-Policy") != "no-referrer" {
+			t.Fatalf("missing security headers: cc=%q rp=%q", rr.Header().Get("Cache-Control"), rr.Header().Get("Referrer-Policy"))
+		}
+		if e.debrid.createCalls != 0 {
+			t.Fatalf("expected existing torrent reuse, createCalls=%d", e.debrid.createCalls)
+		}
+	})
+
+	t.Run("refuses download link containing api key", func(t *testing.T) {
+		e.debrid.dlURL = "https://cdn.torbox.example/video.mkv?token=" + apiKey
+		rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=regular", nil)
+		if rr.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", rr.Code)
+		}
+		if strings.Contains(rr.Body.String(), apiKey) || rr.Header().Get("Location") != "" {
+			t.Fatalf("leaked key or location: loc=%q body=%q", rr.Header().Get("Location"), rr.Body.String())
+		}
+	})
+
+	t.Run("new torrent not ready redirects to caching.mp4", func(t *testing.T) {
+		e.debrid.torrents = nil
+		e.debrid.createCalls = 0
+		e.debrid.createResp = &debrid.TorrentInfo{ID: 99}
+		e.debrid.getResp = &debrid.TorrentInfo{
+			ID:            99,
+			Progress:      0.4,
+			DownloadState: "downloading",
+		}
+		rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=regular", nil)
+		if rr.Code != http.StatusFound || rr.Header().Get("Location") != "/assets/caching.mp4" {
+			t.Fatalf("status=%d loc=%q, want 302 /assets/caching.mp4", rr.Code, rr.Header().Get("Location"))
+		}
+		if e.debrid.createCalls != 1 {
+			t.Fatalf("createCalls = %d, want 1", e.debrid.createCalls)
+		}
+	})
+
+	t.Run("create ErrNotCached returns 404", func(t *testing.T) {
+		e.debrid.torrents = nil
+		e.debrid.createErr = debrid.ErrNotCached
+		rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=regular", nil)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", rr.Code)
+		}
+		e.debrid.createErr = nil
+	})
+
+	logs := e.logBuf.String()
+	if strings.Contains(logs, apiKey) || strings.Contains(logs, tokKey) || strings.Contains(logs, tokKeyless) {
+		t.Fatalf("secret leaked in logs: %s", logs)
+	}
+}
+
+func TestPlayRateLimit(t *testing.T) {
+	e := newTestEnv(t, "", "", "", false, 1)
+	tok, _ := e.codec.Encode(security.UserConfig{
+		Version: 1, TorBoxKey: "tb_rl_key_1234", AllowUncached: true, Seed: security.SeedAuto,
+	})
+	e.debrid.torrents = []debrid.TorrentInfo{{ID: 1, Hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+	e.debrid.getResp = &debrid.TorrentInfo{ID: 1, Progress: 0.1, DownloadState: "downloading"}
+
+	rr1 := doReq(e.router, http.MethodGet, "/c/"+tok+"/play/onepace:1:1", nil)
+	if rr1.Code != http.StatusFound {
+		t.Fatalf("first request status = %d, want 302", rr1.Code)
+	}
+	rr2 := doReq(e.router, http.MethodGet, "/c/"+tok+"/play/onepace:1:1", nil)
+	if rr2.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request status = %d, want 429", rr2.Code)
+	}
+}
+
+func TestAdminReloadAndAssets(t *testing.T) {
+	t.Run("admin reload disabled when token unset", func(t *testing.T) {
+		e := newTestEnv(t, "", "", "", false, 60)
+		rr := doReq(e.router, http.MethodPost, "/admin/reload", nil)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", rr.Code)
+		}
+	})
+
+	t.Run("admin reload auth and reload", func(t *testing.T) {
+		e := newTestEnv(t, "", "", "reload-secret", false, 60)
+
+		rr := doReq(e.router, http.MethodPost, "/admin/reload", map[string]string{
+			"Authorization": "Bearer wrong",
+		})
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("bad token status = %d, want 401", rr.Code)
+		}
+
+		writeFixture(t, e.dataDir, "Romance Dawn 01 Reloaded")
+		rr = doReq(e.router, http.MethodPost, "/admin/reload", map[string]string{
+			"Authorization": "Bearer reload-secret",
+		})
+		if rr.Code != http.StatusOK {
+			t.Fatalf("reload status = %d, want 200", rr.Code)
+		}
+		ep, ok := e.store.Episode("onepace:1:1")
+		if !ok || ep.Title != "Romance Dawn 01 Reloaded" {
+			t.Fatalf("expected reloaded episode title, got ok=%v title=%q", ok, ep.Title)
+		}
+	})
+
+	t.Run("healthz, static, caching asset", func(t *testing.T) {
+		e := newTestEnv(t, "", "", "", false, 60)
+
+		rr := doReq(e.router, http.MethodGet, "/healthz", nil)
+		if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"episodes":2`) {
+			t.Fatalf("healthz = %d %s", rr.Code, rr.Body.String())
+		}
+
+		rr = doReq(e.router, http.MethodGet, "/static/subs/ep1.srt", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("static status = %d", rr.Code)
+		}
+		if rr.Header().Get("Cache-Control") != "public, max-age=86400" {
+			t.Fatalf("unexpected cache-control: %q", rr.Header().Get("Cache-Control"))
+		}
+
+		rr = doReq(e.router, http.MethodGet, "/static/subs", nil)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("dir listing status = %d, want 404", rr.Code)
+		}
+
+		rr = doReq(e.router, http.MethodGet, "/static/../data/index.json", nil)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("traversal status = %d, want 404", rr.Code)
+		}
+
+		rr = doReq(e.router, http.MethodGet, "/assets/caching.mp4", map[string]string{
+			"Range": "bytes=0-15",
+		})
+		if rr.Code != http.StatusPartialContent {
+			t.Fatalf("range status = %d, want 206", rr.Code)
+		}
+		if rr.Header().Get("Content-Type") != "video/mp4" {
+			t.Fatalf("content-type = %q, want video/mp4", rr.Header().Get("Content-Type"))
+		}
+		body, _ := io.ReadAll(rr.Body)
+		if !bytes.Equal(body, assets.CachingMP4[:16]) {
+			t.Fatalf("range body mismatch")
+		}
+	})
+}

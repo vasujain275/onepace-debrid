@@ -1,12 +1,12 @@
 # Code Map — `onepace-debrid`
 
-> **Status:** Covers implemented packages through **Slice 3.2 (Phase 3 complete)**. Unbuilt slices are listed separately under [Planned Packages](#planned-packages-not-yet-implemented).
+> **Status:** Covers implemented packages through **Slice 4.1**. Unbuilt slices are listed separately under [Planned Packages](#planned-packages-not-yet-implemented).
 
 ## Repository Root
 
 | File / Directory | Purpose |
 |---|---|
-| `go.mod`, `go.sum` | Module `github.com/vasujain275/onepace-debrid` (Go 1.25, `godotenv` direct, `chi/v5` indirect until Slice 4.1). |
+| `go.mod`, `go.sum` | Module `github.com/vasujain275/onepace-debrid` (Go 1.25, `godotenv` direct; `chi/v5` imported directly by `cmd/onepace/api.go` and `internal/addon/handler.go`, currently marked `// indirect` in `go.mod`). |
 | `Taskfile.yaml`, `.air.toml`, `.env.example`, `.gitignore` | Local task runner, live-reload config, env template, and ignore rules (`bin/`, `cache/`, `.env`, `scripts/subtitles/`). |
 | `config/arcs.json` | Seeded ordered arc-title → episode-ID-prefix map (37 arcs; JSON key order defines `season` numbers). |
 | `config/kai.json` | Seeded One Piece Kai batch dataset (83 entries; placeholder `"Natural Born King"` at index `66` preserves `fileIdx`). |
@@ -18,7 +18,8 @@
 
 | File | Responsibility & Key Symbols |
 |---|---|
-| [`cmd/onepace/main.go`](../cmd/onepace/main.go) | Loads optional `.env`; implements `version` and `scrape` (`GOOGLE_API_KEY`, `DATA_DIR`, `SUBTITLES_DIR`, `RSS_URL`, `RSS_ENABLED`, `LOG_LEVEL`, `LOG_FORMAT`, `SIGINT`/`SIGTERM`). `serve` is a stub pending Slice 4.1. |
+| [`cmd/onepace/main.go`](../cmd/onepace/main.go) | Loads optional `.env`; implements `version`, `serve` (calls `NewApplication` + `app.Run` with `SIGINT`/`SIGTERM`), and `scrape` (`GOOGLE_API_KEY`, `DATA_DIR`, `SUBTITLES_DIR`, `RSS_URL`, `RSS_ENABLED`, `LOG_LEVEL`, `LOG_FORMAT`, `SIGINT`/`SIGTERM`). |
+| [`cmd/onepace/api.go`](../cmd/onepace/api.go) | `Application`, `NewApplication(version)` (env config, `CONFIG_SECRET` warning, `Store.Load`, `torbox.Client`, `debrid.Cache`, `PlayLimiter`, `chi` middleware & `addon.Handler`), and `Run(ctx)` (`SIGHUP` reload, `10s`/`30s`/`120s` timeouts, `30s` graceful shutdown, `PlayLimiter.Stop()`). |
 
 ### `internal/env`
 
@@ -90,22 +91,41 @@
 | [`internal/debrid/torbox/client.go`](../internal/debrid/torbox/client.go) | TorBox REST v1 `Client` (`VerifyKey`, `CheckCached` in batches of `100`, `ListTorrents`, `GetTorrent`, multipart `CreateTorrent` w/ `DOWNLOAD_NOT_CACHED`→`ErrNotCached`, `RequestDownloadLink` w/ `redirect=false` and redirect suppression, `15s` timeout, `16 MiB` response cap, `scrub()`, non-wrapping `wrapNetErr`). |
 | [`internal/debrid/torbox/client_test.go`](../internal/debrid/torbox/client_test.go) | `httptest` unit tests covering batching, error mapping, `redirect=false`, and zero API-key leakage. |
 
+### `internal/middleware`
+
+| File | Responsibility & Key Symbols |
+|---|---|
+| [`internal/middleware/cors.go`](../internal/middleware/cors.go) | `CORS`: sets `Access-Control-Allow-Origin: *`, `GET, POST, OPTIONS`, `Content-Type, Authorization`, and returns `204` on `OPTIONS`. |
+| [`internal/middleware/security.go`](../internal/middleware/security.go) | `NoStoreNoReferrer`: sets `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. |
+| [`internal/middleware/logging.go`](../internal/middleware/logging.go) | `RequestLogger(logger)`: wraps `http.ResponseWriter` (preserving `Flush`/`Unwrap`), logs `method`, `logging.RedactURL(r.URL.RequestURI())`, `status`, `bytes`, `duration_ms`. |
+| [`internal/middleware/ratelimit.go`](../internal/middleware/ratelimit.go) | `ClientIP(r, trustProxy)` and `RateLimiter` (`NewRateLimiter`, `Middleware` returning `429 Retry-After: 60`, idle bucket cleanup every `1m` after `5m` TTL, idempotent `Stop()`). |
+| [`internal/middleware/middleware_test.go`](../internal/middleware/middleware_test.go) | Unit tests for CORS, headers, redacted logging, `ClientIP`, and rate limiting/cleanup. |
+
+### `internal/addon`
+
+| File | Responsibility & Key Symbols |
+|---|---|
+| [`internal/addon/types.go`](../internal/addon/types.go) | `ManifestID` (`dev.vasujain.onepace-debrid`), `Manifest`, `ManifestResource`, `ManifestCatalog`, `ManifestExtra`, `ManifestBehaviorHints`, `StreamResponse`, `StreamObject`, `StreamSubtitle`, `StreamBehaviorHints`. |
+| [`internal/addon/service.go`](../internal/addon/service.go) | `Service` (`Manifest`, `Catalog`, `Meta`, `Streams`, `ResolvePlay`), `ErrKeyRequired`, `ErrNotFound`, `readyStates` check, `debrid.MatchFile`, `buildMagnet`, `rewriteSubtitles`, `containsSecret`/`scrubSecret`. |
+| [`internal/addon/handler.go`](../internal/addon/handler.go) | `Handler` (`Mount`, `BaseURL`): `/healthz`, `/manifest.json`, `/c/{token}/{manifest.json,catalog/...,meta/...,stream/...,play/{episodeID}}`, conditional unprefixed keyless routes (`403` when `ADDON_PASSWORD` set), `/static/*` (`max-age=86400`, traversal/dir-listing guards), `/assets/caching.mp4` (`video/mp4`, Range), `POST /admin/reload` (`404` unset, constant-time Bearer `401`/`200`). |
+| [`internal/addon/addon_test.go`](../internal/addon/addon_test.go) | Integration tests with `httptest` + fake `debrid.Provider` covering manifest, catalog search, meta, streams, lazy `/play`, auth/HMAC, rate limits, static/asset serving, reload auth, and log redaction. |
+
 ## Documentation (`docs/`)
 
 | File | Purpose |
 |---|---|
 | [`docs/README.md`](./README.md) | Documentation index and current slice status. |
 | [`docs/PLAN.md`](./PLAN.md) | Master implementation plan, shared contracts, and slice completion tracker. |
-| [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md) | Architectural decisions and component status. |
-| [`docs/SECURITY.md`](./SECURITY.md) | Config token wire format, `CONFIG_SECRET`, `ADDON_PASSWORD`, TorBox/cache isolation, and planned HTTP controls. |
+| [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md) | Architectural decisions, request lifecycle, route table, and component status. |
+| [`docs/SECURITY.md`](./SECURITY.md) | Config token wire format, `CONFIG_SECRET`, `ADDON_PASSWORD`, TorBox/cache isolation, HTTP controls, and planned configure-UI guards. |
 | [`docs/DATA-PIPELINE.md`](./DATA-PIPELINE.md) | End-to-end scraper pipeline, invariants, failure modes, and parity status. |
+| [`docs/OPERATIONS.md`](./OPERATIONS.md) | Runtime env vars (`serve` & `scrape`), startup warnings, `SIGHUP` and `POST /admin/reload`, health check, and planned Docker/CI. |
 | [`docs/CODEMAP.md`](./CODEMAP.md) | This file. |
 
 ## Planned Packages (Not Yet Implemented)
 
 | Slice | Path | Planned Role |
 |---|---|---|
-| 4.1 | `internal/middleware/`, `internal/addon/`, `cmd/onepace/api.go` | `chi` HTTP server, CORS, redacted request logger, rate limiter, Stremio/Nuvio endpoints, lazy `/play`, `SIGHUP` + `/admin/reload`. |
 | 4.2 | `internal/configure/` | One Piece `templ` + vendored `htmx` configure UI and embedded CSS/JS assets. |
 | 5.1 | `Dockerfile`, `docker-compose.yaml`, `.github/workflows/` | Multi-stage static image, compose setup, CI checks, and hourly scrape workflow. |
 | 5.2 | E2E tests, `docs/QA-CHECKLIST.md` | End-to-end acceptance suite and manual Stremio/Nuvio QA docs. |

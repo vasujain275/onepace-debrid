@@ -30,13 +30,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	// ponytail: serve stub is replaced in Slice 4.1.
 	switch os.Args[1] {
 	case "version":
 		fmt.Printf("onepace %s\n", version)
 	case "serve":
-		fmt.Fprintln(os.Stderr, "onepace serve: not yet implemented (pending Slice 4.1)")
-		os.Exit(1)
+		if err := runServe(); err != nil {
+			fmt.Fprintf(os.Stderr, "onepace serve: %v\n", err)
+			os.Exit(1)
+		}
 	case "scrape":
 		if err := runScrape(); err != nil {
 			fmt.Fprintf(os.Stderr, "onepace scrape: %v\n", err)
@@ -46,6 +47,18 @@ func main() {
 		fmt.Fprintf(os.Stderr, "onepace: unknown command %q\n%s\n", os.Args[1], usage)
 		os.Exit(1)
 	}
+}
+
+func runServe() error {
+	app, err := NewApplication(version)
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	return app.Run(ctx)
 }
 
 func runScrape() error {
