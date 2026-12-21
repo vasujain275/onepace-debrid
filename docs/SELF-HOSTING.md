@@ -2,10 +2,6 @@
 
 Run your own copy of One Pace Debrid using the pre-built multi-arch Docker image or Docker Compose.
 
-## Prerequisites
-
-A fresh clone only includes `catalog/series/seriesCatalog.json`. Before `onepace serve` starts, generate `data/index.json` and `meta/series/onepace.json` once using `onepace scrape` (requires `GOOGLE_API_KEY`; see [DATA-PIPELINE.md](./DATA-PIPELINE.md)) or reuse artifacts from the hourly [`.github/workflows/scrape.yml`](../.github/workflows/scrape.yml) workflow, then mount them read-only into the container.
-
 ## Environment Setup
 
 Generate a 32-byte key for `v1e.` AES-256-GCM config tokens:
@@ -14,17 +10,20 @@ Generate a 32-byte key for `v1e.` AES-256-GCM config tokens:
 openssl rand -base64 32
 ```
 
-Create a `.env` file:
+Create a `.env` file pointing at the public Cloudflare Pages static data feed — **zero `GOOGLE_API_KEY`, zero `ffmpeg`, and zero manual scrape required**:
 
 ```env
 CONFIG_SECRET=<paste-32-byte-base64-key>
+REMOTE_DATA_URL=https://onepace-data.vasujain.me
+# Optional: poll interval for version.json (default 6h, with jitter)
+REMOTE_SYNC_INTERVAL=6h
 # Optional: gate /configure generation and HMAC-SHA256-sign all /c/{token}/* URLs
 ADDON_PASSWORD=
 # Optional: canonical HTTPS origin behind a reverse proxy
 PUBLIC_URL=https://onepace.example.com
 ```
 
-See [`.env.example`](../.env.example) and [OPERATIONS.md](./OPERATIONS.md) for all available settings.
+On startup, `onepace serve` fetches `version.json` and SHA-256-verified catalog artifacts from `REMOTE_DATA_URL`, serves subtitles from that origin, and polls every `REMOTE_SYNC_INTERVAL` with `If-None-Match` (`ETag`) conditional requests. See [`.env.example`](../.env.example) and [OPERATIONS.md](./OPERATIONS.md) for all available settings.
 
 ## Option A — Pre-built GHCR Image
 
@@ -34,10 +33,6 @@ Multi-arch images are published for `linux/amd64` and `linux/arm64`:
 docker run -d --name onepace-debrid --restart unless-stopped \
   -p 8080:8080 \
   --env-file .env \
-  -v "$(pwd)/data:/app/data:ro" \
-  -v "$(pwd)/meta:/app/meta:ro" \
-  -v "$(pwd)/catalog:/app/catalog:ro" \
-  -v "$(pwd)/static:/app/static:ro" \
   ghcr.io/vasujain275/onepace-debrid:latest
 
 curl -fsS http://127.0.0.1:8080/healthz
@@ -47,16 +42,20 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 ```sh
 cp .env.example .env
-# Edit .env with CONFIG_SECRET and populate/uncomment data/, meta/, catalog/, static/ mounts
+# Edit .env with CONFIG_SECRET (REMOTE_DATA_URL defaults to https://onepace-data.vasujain.me)
 docker compose up -d --build
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-`docker-compose.yaml` binds port `8080`, runs as non-root UID `10001`, and includes commented `:ro` bind mounts for zero-rebuild catalog reloads.
+`docker-compose.yaml` binds port `8080` and runs as non-root UID `10001`.
+
+## Local-Only / Air-Gapped Mode
+
+To run without the remote feed, set `REMOTE_DATA_URL=""`, generate `data/index.json` and `meta/series/onepace.json` once via `onepace scrape` (requires `GOOGLE_API_KEY`; see [DATA-PIPELINE.md](./DATA-PIPELINE.md)), and mount `data/`, `meta/`, `catalog/`, and `static/` read-only into `/app/` (commented `:ro` mounts are included in `docker-compose.yaml`).
 
 ## Releases & Versioning
 
-The release version lives in [`VERSION`](../VERSION) (currently `v0.1.0`). Bumping `VERSION` on `main` triggers [`.github/workflows/release-version.yml`](../.github/workflows/release-version.yml), which:
+The release version lives in [`VERSION`](../VERSION) (currently `v0.2.0`). Bumping `VERSION` on `main` triggers [`.github/workflows/release-version.yml`](../.github/workflows/release-version.yml), which:
 
 1. Validates `VERSION` and matches it against `HEAD:VERSION`.
 2. Builds and pushes the multi-arch image `ghcr.io/vasujain275/onepace-debrid:<version>` (`linux/amd64`, `linux/arm64`).

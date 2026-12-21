@@ -1,0 +1,19 @@
+/*
+  Access-Control-Allow-Origin: *
+  Access-Control-Allow-Methods: GET, HEAD, OPTIONS
+  X-Content-Type-Options: nosniff
+
+/version.json
+  Cache-Control: public, max-age=300, must-revalidate
+
+/data/*
+  Cache-Control: public, max-age=300
+
+/meta/*
+  Cache-Control: public, max-age=300
+
+/catalog/*
+  Cache-Control: public, max-age=300
+
+/static/*
+  Cache-Control: public, max-age=86400

@@ -741,3 +741,66 @@ func TestAdminReloadAndAssets(t *testing.T) {
 		}
 	})
 }
+
+func TestSubtitleBaseURLAndReloadFunc(t *testing.T) {
+	const apiKey = "tb_sub_cdn_key_12345"
+	e := newTestEnv(t, "", "https://addon.example", "reload-secret", false, 60)
+	e.handler.Service.SubtitleBaseURL = "https://cdn.example.pages.dev/"
+	e.debrid.cachedMap = map[string]debrid.CachedResult{
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {InfoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Cached: true},
+	}
+
+	tok, err := e.codec.Encode(security.UserConfig{
+		Version: 1, TorBoxKey: apiKey, AllowUncached: false, P2PFallback: true, Seed: security.SeedAuto,
+	})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	rr := doReq(e.router, http.MethodGet, "/c/"+tok+"/stream/series/onepace:1:1.json", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("stream status = %d, want 200", rr.Code)
+	}
+	var resp addon.StreamResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode stream: %v", err)
+	}
+	if len(resp.Streams) < 2 {
+		t.Fatalf("expected TorBox and P2P streams, got %d", len(resp.Streams))
+	}
+	// TorBox stream keeps /play URL on addon PublicURL, rewrites subtitles to CDN.
+	if !strings.HasPrefix(resp.Streams[0].URL, "https://addon.example/c/"+tok+"/play/") {
+		t.Fatalf("play URL = %q, want addon.example host", resp.Streams[0].URL)
+	}
+	wantSub := "https://cdn.example.pages.dev/static/subs/ep1.srt"
+	if len(resp.Streams[0].Subtitles) != 1 || resp.Streams[0].Subtitles[0].URL != wantSub {
+		t.Fatalf("torbox subtitle URL = %+v, want %q", resp.Streams[0].Subtitles, wantSub)
+	}
+	// P2P stream also rewrites subtitles to CDN.
+	if len(resp.Streams[1].Subtitles) != 1 || resp.Streams[1].Subtitles[0].URL != wantSub {
+		t.Fatalf("p2p subtitle URL = %+v, want %q", resp.Streams[1].Subtitles, wantSub)
+	}
+
+	// ReloadFunc is invoked by POST /admin/reload instead of default Store.Load.
+	called := false
+	e.handler.ReloadFunc = func(context.Context) error {
+		called = true
+		return nil
+	}
+	rr = doReq(e.router, http.MethodPost, "/admin/reload", map[string]string{
+		"Authorization": "Bearer reload-secret",
+	})
+	if rr.Code != http.StatusOK || !called {
+		t.Fatalf("admin reload: status=%d called=%v, want 200 true", rr.Code, called)
+	}
+
+	e.handler.ReloadFunc = func(context.Context) error {
+		return errors.New("sync boom")
+	}
+	rr = doReq(e.router, http.MethodPost, "/admin/reload", map[string]string{
+		"Authorization": "Bearer reload-secret",
+	})
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("admin reload error status = %d, want 500", rr.Code)
+	}
+}

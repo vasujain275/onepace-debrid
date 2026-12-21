@@ -1,6 +1,6 @@
 # Operations — `onepace-debrid`
 
-> **Status:** Covers `onepace serve`, `onepace scrape`, the Configure UI, Docker/Compose, and GitHub Actions workflows implemented through **Slice 5.1**. Only E2E acceptance tests and `docs/QA-CHECKLIST.md` (**Slice 5.2**) remain **planned, not yet implemented**.
+> **Status:** Covers `onepace serve`, `onepace scrape`, the Configure UI, remote static data sync, Cloudflare Pages publishing, Docker/Compose, and GitHub Actions workflows (`v0.2.0`).
 
 ## CLI Subcommands
 
@@ -25,7 +25,9 @@ Code defaults come from [`cmd/onepace/api.go`](../cmd/onepace/api.go). Where [`.
 | `PUBLIC_URL` | `""` | `""` | Canonical base URL for subtitle URLs (e.g. `https://onepace.example.com`). When empty, derived from request scheme/host (and `X-Forwarded-Proto` / `X-Forwarded-Host` when `TRUST_PROXY=true`). |
 | `LOG_LEVEL` | `info` | `info` | `debug` \| `info` \| `warn` \| `error`. |
 | `LOG_FORMAT` | `json` | `json` | `json` \| `text` (writes to `stderr`). |
-| `DATA_DIR` | `.` | `.` | Directory containing `data/index.json`, `meta/series/onepace.json`, `catalog/series/seriesCatalog.json`, and `static/`. |
+| `DATA_DIR` | `.` | `.` | Local directory for `data/index.json`, `meta/series/onepace.json`, `catalog/series/seriesCatalog.json`, and `static/` (also used as warm-start fallback and best-effort cache when `REMOTE_DATA_URL` is set). |
+| `REMOTE_DATA_URL` | `""` | `https://onepace-data.vasujain.me` | Optional static CDN data feed (Cloudflare Pages). When set, syncs `version.json` + SHA-256-verified JSON artifacts via `ETag` and sets subtitle base URL to this origin. Empty = local `DATA_DIR` only. |
+| `REMOTE_SYNC_INTERVAL` | `6h` | `6h` | Poll interval for `version.json` (plus random jitter up to `min(5m, interval/20)`). Values `<= 0` disable background polling. |
 | `TRUST_PROXY` | `true` | `true` | Enables reading `X-Forwarded-For` / `X-Real-IP` for client IP (rate limiting + TorBox `user_ip`) and `X-Forwarded-Proto` / `X-Forwarded-Host` for `BaseURL`. |
 | `CONFIG_SECRET` | `""` | `""` | Optional 32-byte standard base64 key (`openssl rand -base64 32`). Enables AES-256-GCM `v1e.` config tokens. Unset logs a loud startup `WARN` and falls back to unencrypted `v1p.` tokens. |
 | `ADDON_PASSWORD` | `""` | `""` | Optional. When set, HMAC-SHA256-signs `/c/{token}/*` tokens, sets `configurationRequired: true` on bare `GET /manifest.json`, and returns `403` on unprefixed catalog/meta/stream routes. |
@@ -57,13 +59,13 @@ Source: [`cmd/onepace/main.go`](../cmd/onepace/main.go)
 - **Unencrypted token warning:** When `CONFIG_SECRET` is empty, `NewApplication` logs:
   `CONFIG_SECRET is not set; using unencrypted v1p dev fallback for config tokens (do not use in production)` at `WARN` level.
 - **Invalid `CONFIG_SECRET`:** Non-empty values that fail base64 decoding or are not 32 bytes abort startup.
-- **Missing/empty catalog:** `store.Load(DATA_DIR)` runs at startup; missing/invalid JSON or an empty episode map aborts startup.
+- **Missing/empty catalog:** When `REMOTE_DATA_URL` is unset, `store.Load(DATA_DIR)` must succeed or startup aborts. When `REMOTE_DATA_URL` is set, startup warm-loads `DATA_DIR` if present, runs an initial `RemoteSyncer.Sync` (`30s` timeout), and aborts only if neither succeeds.
 - **HTTP server timeouts:** `ReadHeaderTimeout: 10s`, `WriteTimeout: 30s`, `IdleTimeout: 120s`.
 - **Graceful shutdown:** On `SIGINT` / `SIGTERM`, `srv.Shutdown` drains in-flight requests for up to `30s`, and `ConfigureLimiter.Stop()` + `PlayLimiter.Stop()` halt rate-limiter cleanup goroutines.
 
 ## Zero-Downtime Catalog Reload
 
-Both reload mechanisms call `Store.Load(DATA_DIR)` and atomically swap the in-memory snapshot via `atomic.Pointer`. If reading, decoding, or validation fails, the previous snapshot stays live.
+Both reload mechanisms call `RemoteSyncer.Sync` (when `REMOTE_DATA_URL` is set) or `Store.Load(DATA_DIR)` (local-only mode) and atomically swap the in-memory snapshot via `atomic.Pointer`. If reading, decoding, digest verification, or validation fails, the previous snapshot stays live.
 
 ### `SIGHUP`
 
@@ -117,11 +119,16 @@ task templ   # runs: templ generate ./internal/configure/templates
 docker compose up -d --build
 ```
 
+## Cloudflare Pages Data Feed
+
+- **[`wrangler.toml`](../wrangler.toml)** configures the `onepace-data` Cloudflare Pages project with `pages_build_output_dir = "./dist-pages"`.
+- **[`cf-pages/`](../cf-pages/)** holds static publishing assets copied into `dist-pages/` (`_headers` and `index.html`).
+
 ## GitHub Actions Workflows
 
 - **[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)** (`permissions: contents: read`): runs on push to `main` and PRs. Installs `templ` `v0.3.1118` and verifies zero drift on `*_templ.go`, checks `gofmt`, runs `go vet ./...`, `go test -race ./...`, `CGO_ENABLED=0 go build`, and `docker build -t onepace-debrid:ci .`.
-- **[`.github/workflows/scrape.yml`](../.github/workflows/scrape.yml)** (`permissions: contents: write`): runs hourly (`0 * * * *`) and on `workflow_dispatch`. Checks out `one-pace/one-pace-public-subtitles` with `persist-credentials: false`, sets up Go `1.26` and FFmpeg, caches `cache/`, runs `go run ./cmd/onepace scrape` using `secrets.GOOGLE_API_KEY`, commits only `data/`, `meta/`, `catalog/`, and `static/`, and optionally sends `POST $RELOAD_URL` with `Authorization: Bearer $ADMIN_RELOAD_TOKEN` when both `RELOAD_URL` and `ADMIN_RELOAD_TOKEN` secrets are set.
-- **[`.github/workflows/release-version.yml`](../.github/workflows/release-version.yml)** (`permissions: contents: write, packages: write`): runs on push to `main` touching [`VERSION`](../VERSION) (currently `v0.1.0`) and on `workflow_dispatch`. Validates `VERSION` matches `HEAD:VERSION` and semver format, builds and pushes multi-arch (`linux/amd64,linux/arm64`) `ghcr.io/<owner>/<repo>:<version>` with `VERSION` build-arg, creates/verifies the annotated git tag, publishes a GitHub Release, and promotes `:latest` for stable `vX.Y.Z` releases matching `main`.
+- **[`.github/workflows/scrape.yml`](../.github/workflows/scrape.yml)** (`permissions: contents: read, deployments: write`): runs every 6 hours (`0 */6 * * *`) and on `workflow_dispatch`. Checks out `one-pace/one-pace-public-subtitles` with `persist-credentials: false`, sets up Go `1.26` and FFmpeg, caches `cache/`, runs `go run ./cmd/onepace scrape` using `secrets.GOOGLE_API_KEY`, assembles `dist-pages/` (requiring `version.json`, `data/index.json`, `meta/series/onepace.json`, plus `catalog/`, optional `static/`, and `cf-pages/{_headers,index.html}`), deploys via Cloudflare Pages Direct Upload (`cloudflare/wrangler-action@v3`) when `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are set (otherwise logs a notice), and optionally triggers `POST $RELOAD_URL` passing `Authorization: Bearer $ADMIN_RELOAD_TOKEN` via `stdin` (`curl -H @-`).
+- **[`.github/workflows/release-version.yml`](../.github/workflows/release-version.yml)** (`permissions: contents: write, packages: write`): runs on push to `main` touching [`VERSION`](../VERSION) (currently `v0.2.0`) and on `workflow_dispatch`. Validates `VERSION` matches `HEAD:VERSION` and semver format, builds and pushes multi-arch (`linux/amd64,linux/arm64`) `ghcr.io/<owner>/<repo>:<version>` with `VERSION` build-arg, creates/verifies the annotated git tag, publishes a GitHub Release, and promotes `:latest` for stable `vX.Y.Z` releases matching `main`.
 
 ## Reverse-Proxy HTTPS Checklist
 
@@ -129,7 +136,3 @@ docker compose up -d --build
 - Keep `TRUST_PROXY=true` **only** behind a proxy that strips/overwrites client-supplied `X-Forwarded-*` headers; otherwise set `TRUST_PROXY=false` to prevent IP/host spoofing.
 - Generate and set `CONFIG_SECRET` via `openssl rand -base64 32` so config tokens use AES-256-GCM (`v1e.`) instead of unencrypted `v1p.` dev tokens.
 - Optionally set `ADDON_PASSWORD` to gate `/configure` generation and HMAC-sign `/c/{token}/*` routes, and `ADMIN_RELOAD_TOKEN` if using `scrape.yml`'s reload webhook.
-
-## Planned Operations (Not Yet Implemented)
-
-- **Slice 5.2:** End-to-end acceptance test suite and `docs/QA-CHECKLIST.md`.

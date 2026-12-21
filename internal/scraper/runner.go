@@ -3,7 +3,10 @@ package scraper
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -15,7 +18,27 @@ import (
 	"github.com/vasujain275/onepace-debrid/internal/catalog"
 )
 
-const catalogSchemaVersion = 1
+const (
+	catalogSchemaVersion = 1
+	indexRelPath         = "data/index.json"
+	metaRelPath          = "meta/series/onepace.json"
+	catalogRelPath       = "catalog/series/seriesCatalog.json"
+)
+
+// DataVersionFile records the relative path, SHA-256 hex digest, and byte size of a data file.
+type DataVersionFile struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+// DataVersionManifest describes the generated catalog bundle in version.json.
+type DataVersionManifest struct {
+	SchemaVersion int                        `json:"schemaVersion"`
+	GeneratedAt   string                     `json:"generatedAt"`
+	Episodes      int                        `json:"episodes"`
+	Files         map[string]DataVersionFile `json:"files"`
+}
 
 var arcAliases = map[string]string{
 	"alabasta": "arabasta",
@@ -561,6 +584,32 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 	}
 	summary.RemovedSubtitles = removed
 
+	manifest := DataVersionManifest{
+		SchemaVersion: catalogSchemaVersion,
+		GeneratedAt:   generatedAt,
+		Episodes:      summary.Episodes,
+		Files: map[string]DataVersionFile{
+			indexRelPath: dataVersionFile(indexRelPath, indexBytes),
+			metaRelPath:  dataVersionFile(metaRelPath, metaBytes),
+		},
+	}
+	catalogBytes, err := os.ReadFile(filepath.Join(dataDir, filepath.FromSlash(catalogRelPath)))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read %s: %w", catalogRelPath, err)
+		}
+	} else {
+		manifest.Files[catalogRelPath] = dataVersionFile(catalogRelPath, catalogBytes)
+	}
+	versionBytes, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal version.json: %w", err)
+	}
+	versionBytes = append(versionBytes, '\n')
+	if err := writeFileAtomic(filepath.Join(dataDir, "version.json"), versionBytes); err != nil {
+		return nil, fmt.Errorf("write version.json: %w", err)
+	}
+
 	logger.Info("scrape complete",
 		"episodes", summary.Episodes,
 		"onePaceEpisodes", summary.OnePaceEpisodes,
@@ -706,6 +755,15 @@ func mergeTrackers(groups ...[]string) []string {
 		}
 	}
 	return out
+}
+
+func dataVersionFile(relPath string, content []byte) DataVersionFile {
+	sum := sha256.Sum256(content)
+	return DataVersionFile{
+		Path:   relPath,
+		SHA256: hex.EncodeToString(sum[:]),
+		Size:   int64(len(content)),
+	}
 }
 
 func buildSeriesMeta(videos []catalog.Video) catalog.MetaResponse {

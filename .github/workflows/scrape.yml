@@ -2,15 +2,23 @@ name: Scrape Catalog
 
 on:
   schedule:
-    - cron: '0 * * * *'
+    - cron: '0 */6 * * *'
   workflow_dispatch:
 
+concurrency:
+  group: scrape-data
+  cancel-in-progress: false
+
 permissions:
-  contents: write
+  contents: read
+  deployments: write
 
 jobs:
   scrape:
     runs-on: ubuntu-latest
+    env:
+      CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v4
 
@@ -44,17 +52,35 @@ jobs:
           RSS_ENABLED: 'true'
         run: go run ./cmd/onepace scrape
 
-      - name: Commit updated artifacts
+      - name: Assemble dist-pages
         run: |
-          if [ -n "$(git status --porcelain -- data meta catalog static)" ]; then
-            for d in data meta catalog static; do
-              if [ -d "$d" ]; then git add "$d"; fi
-            done
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git commit -m "chore(catalog): update scraped catalog artifacts"
-            git push
+          set -euo pipefail
+          for f in version.json data/index.json meta/series/onepace.json; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Required artifact missing: $f"
+              exit 1
+            fi
+          done
+          rm -rf dist-pages
+          mkdir -p dist-pages
+          cp -r data meta catalog dist-pages/
+          if [ -d static ]; then
+            cp -r static dist-pages/
           fi
+          cp version.json cf-pages/_headers cf-pages/index.html dist-pages/
+
+      - name: Deploy to Cloudflare Pages
+        if: env.CF_TOKEN != '' && env.CF_ACCOUNT != ''
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ env.CF_TOKEN }}
+          accountId: ${{ env.CF_ACCOUNT }}
+          command: pages deploy dist-pages --project-name=onepace-data --branch=main
+
+      - name: Notice if Cloudflare secrets missing
+        if: env.CF_TOKEN == '' || env.CF_ACCOUNT == ''
+        run: |
+          echo "::notice::Skipping Cloudflare Pages deploy: configure CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repository secrets to enable Direct Upload to onepace-data."
 
       - name: Trigger catalog reload
         env:
@@ -62,5 +88,5 @@ jobs:
           ADMIN_RELOAD_TOKEN: ${{ secrets.ADMIN_RELOAD_TOKEN }}
         run: |
           if [ -n "$RELOAD_URL" ] && [ -n "$ADMIN_RELOAD_TOKEN" ]; then
-            curl -fsSL -X POST -H "Authorization: Bearer $ADMIN_RELOAD_TOKEN" "$RELOAD_URL"
+            printf 'Authorization: Bearer %s\n' "$ADMIN_RELOAD_TOKEN" | curl -fsSL -X POST -H @- "$RELOAD_URL"
           fi

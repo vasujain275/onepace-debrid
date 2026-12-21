@@ -32,12 +32,13 @@ var readyStates = map[string]bool{
 
 // Service implements Stremio addon manifest, catalog, meta, stream, and playback logic.
 type Service struct {
-	Store   *catalog.Store
-	Debrid  debrid.Provider
-	Cache   *debrid.Cache
-	Codec   *security.ConfigCodec
-	Logger  *slog.Logger
-	Version string
+	Store           *catalog.Store
+	Debrid          debrid.Provider
+	Cache           *debrid.Cache
+	Codec           *security.ConfigCodec
+	Logger          *slog.Logger
+	Version         string
+	SubtitleBaseURL string
 }
 
 // Manifest builds the Stremio addon manifest for the given install state.
@@ -91,6 +92,10 @@ func (s *Service) Streams(ctx context.Context, episodeID string, cfg security.Us
 	variants := orderVariants(ep.Variants)
 	streams := []StreamObject{}
 	base := strings.TrimRight(baseURL, "/")
+	subBase := base
+	if sb := strings.TrimRight(strings.TrimSpace(s.SubtitleBaseURL), "/"); sb != "" {
+		subBase = sb
+	}
 
 	useTorBox := cfg.TorBoxKey != "" && s.Debrid != nil
 	var (
@@ -120,7 +125,7 @@ func (s *Service) Streams(ctx context.Context, episodeID string, cfg security.Us
 				Name:      formatStreamName(label, v.Resolution),
 				Title:     formatStreamTitle(ep, v),
 				URL:       playURL,
-				Subtitles: rewriteSubtitles(base, v.Subtitles),
+				Subtitles: rewriteSubtitles(subBase, v.Subtitles),
 				BehaviorHints: &StreamBehaviorHints{
 					BingeGroup: "onepace-debrid-" + v.Source + "-" + variantName,
 					Filename:   v.FileName,
@@ -138,7 +143,7 @@ func (s *Service) Streams(ctx context.Context, episodeID string, cfg security.Us
 				InfoHash:  normalizeHash(v.InfoHash),
 				FileIdx:   v.FileIdx,
 				Sources:   trackerSources(v.Trackers),
-				Subtitles: rewriteSubtitles(base, v.Subtitles),
+				Subtitles: rewriteSubtitles(subBase, v.Subtitles),
 				BehaviorHints: &StreamBehaviorHints{
 					BingeGroup: "onepace-debrid-p2p-" + v.Source + "-" + variantName,
 					Filename:   v.FileName,

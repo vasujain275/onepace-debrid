@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -31,6 +32,8 @@ const (
 	defaultConfigureRateLimitRPM = 20
 	defaultPlayRateLimitRPM      = 60
 	defaultCacheMaxEntries       = 4096
+	defaultRemoteSyncInterval    = 6 * time.Hour
+	remoteStartupSyncTimeout     = 30 * time.Second
 	serverReadHeaderTimeout      = 10 * time.Second
 	serverWriteTimeout           = 30 * time.Second
 	serverIdleTimeout            = 120 * time.Second
@@ -43,6 +46,8 @@ type Application struct {
 	DataDir          string
 	Logger           *slog.Logger
 	Store            *catalog.Store
+	Syncer           *catalog.RemoteSyncer
+	SyncInterval     time.Duration
 	Codec            *security.ConfigCodec
 	TorBox           *torbox.Client
 	Cache            *debrid.Cache
@@ -73,6 +78,8 @@ func NewApplication(version string) (*Application, error) {
 	uncachedTTL := env.GetDuration("TORBOX_CACHE_TTL_UNCACHED", defaultUncachedTTL)
 	configureRPM := env.GetInt("RATE_LIMIT_CONFIGURE_RPM", defaultConfigureRateLimitRPM)
 	playRPM := env.GetInt("RATE_LIMIT_PLAY_RPM", defaultPlayRateLimitRPM)
+	remoteDataURL := strings.TrimRight(strings.TrimSpace(env.GetString("REMOTE_DATA_URL", "")), "/")
+	syncInterval := env.GetDuration("REMOTE_SYNC_INTERVAL", defaultRemoteSyncInterval)
 
 	secret, err := security.ParseSecret(env.GetString("CONFIG_SECRET", ""))
 	if err != nil {
@@ -88,11 +95,46 @@ func NewApplication(version string) (*Application, error) {
 	}
 
 	store := catalog.NewStore()
-	if err := store.Load(dataDir); err != nil {
-		return nil, fmt.Errorf("load catalog from %s: %w", dataDir, err)
+	var (
+		syncer   *catalog.RemoteSyncer
+		reloadFn func(context.Context) error
+	)
+	if remoteDataURL != "" {
+		if err := store.Load(dataDir); err == nil {
+			epCount, loadedAt := store.Stats()
+			logger.Info("catalog warm-loaded from local cache", "dataDir", dataDir, "episodes", epCount, "loadedAt", loadedAt.UTC().Format(time.RFC3339))
+		} else {
+			logger.Debug("no local catalog fallback loaded", "dataDir", dataDir, "error", err.Error())
+		}
+
+		syncer = catalog.NewRemoteSyncer(remoteDataURL, dataDir, store, logger)
+		startupCtx, cancel := context.WithTimeout(context.Background(), remoteStartupSyncTimeout)
+		updated, err := syncer.Sync(startupCtx)
+		cancel()
+		if err != nil {
+			if !store.Loaded() {
+				return nil, fmt.Errorf("initial remote catalog sync from %s: %w", remoteDataURL, err)
+			}
+			logger.Warn("initial remote catalog sync failed; keeping local snapshot", "remoteURL", remoteDataURL, "error", err.Error())
+		} else if updated {
+			epCount, loadedAt := store.Stats()
+			logger.Info("remote catalog loaded", "remoteURL", remoteDataURL, "episodes", epCount, "loadedAt", loadedAt.UTC().Format(time.RFC3339))
+		}
+
+		reloadFn = func(ctx context.Context) error {
+			_, err := syncer.Sync(ctx)
+			return err
+		}
+	} else {
+		if err := store.Load(dataDir); err != nil {
+			return nil, fmt.Errorf("load catalog from %s: %w", dataDir, err)
+		}
+		epCount, loadedAt := store.Stats()
+		logger.Info("catalog loaded", "dataDir", dataDir, "episodes", epCount, "loadedAt", loadedAt.UTC().Format(time.RFC3339))
+		reloadFn = func(context.Context) error {
+			return store.Load(dataDir)
+		}
 	}
-	epCount, loadedAt := store.Stats()
-	logger.Info("catalog loaded", "dataDir", dataDir, "episodes", epCount, "loadedAt", loadedAt.UTC().Format(time.RFC3339))
 
 	tbClient := torbox.NewClient(torboxBase)
 	cache := debrid.NewCache(cachedTTL, uncachedTTL, defaultCacheMaxEntries)
@@ -113,12 +155,13 @@ func NewApplication(version string) (*Application, error) {
 	}
 
 	svc := &addon.Service{
-		Store:   store,
-		Debrid:  tbClient,
-		Cache:   cache,
-		Codec:   codec,
-		Logger:  logger,
-		Version: version,
+		Store:           store,
+		Debrid:          tbClient,
+		Cache:           cache,
+		Codec:           codec,
+		Logger:          logger,
+		Version:         version,
+		SubtitleBaseURL: remoteDataURL,
 	}
 
 	handler := &addon.Handler{
@@ -128,6 +171,7 @@ func NewApplication(version string) (*Application, error) {
 		AdminReloadToken: adminReloadToken,
 		DataDir:          dataDir,
 		PlayLimiter:      playLimiter,
+		ReloadFunc:       reloadFn,
 	}
 
 	router := chi.NewRouter()
@@ -142,6 +186,8 @@ func NewApplication(version string) (*Application, error) {
 		DataDir:          dataDir,
 		Logger:           logger,
 		Store:            store,
+		Syncer:           syncer,
+		SyncInterval:     syncInterval,
 		Codec:            codec,
 		TorBox:           tbClient,
 		Cache:            cache,
@@ -170,6 +216,13 @@ func (a *Application) Run(ctx context.Context) error {
 		IdleTimeout:       serverIdleTimeout,
 	}
 
+	runCtx, stopRun := context.WithCancel(ctx)
+	defer stopRun()
+
+	if a.Syncer != nil && a.SyncInterval > 0 {
+		go a.Syncer.Start(runCtx, a.SyncInterval)
+	}
+
 	sighupCh := make(chan os.Signal, 1)
 	signal.Notify(sighupCh, syscall.SIGHUP)
 	defer signal.Stop(sighupCh)
@@ -180,7 +233,13 @@ func (a *Application) Run(ctx context.Context) error {
 		for {
 			select {
 			case <-sighupCh:
-				if err := a.Store.Load(a.DataDir); err != nil {
+				var err error
+				if a.Handler != nil && a.Handler.ReloadFunc != nil {
+					err = a.Handler.ReloadFunc(runCtx)
+				} else {
+					err = a.Store.Load(a.DataDir)
+				}
+				if err != nil {
 					a.Logger.Error("SIGHUP catalog reload failed", "error", err.Error())
 					continue
 				}

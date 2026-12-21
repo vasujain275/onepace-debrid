@@ -343,3 +343,59 @@ func TestStoreConcurrentReadsAndReloads(t *testing.T) {
 	close(done)
 	wg.Wait()
 }
+
+func TestStoreLoadBytes(t *testing.T) {
+	catJSON := []byte(`{"metas":[{"type":"series","id":"onepace","name":"One Pace"}]}`)
+	metaJSON := []byte(`{"meta":{"id":"onepace","type":"series","name":"One Pace","videos":[{"season":1,"episode":1,"id":"onepace:1:1","title":"Ep 1"}]}}`)
+	idxJSON := []byte(`{"schemaVersion":1,"generatedAt":"2026-01-01T00:00:00Z","episodes":{"onepace:1:1":{"id":"onepace:1:1","season":1,"episode":1,"title":"Ep 1"}}}`)
+
+	s := NewStore()
+	if err := s.LoadBytes(catJSON, metaJSON, idxJSON); err != nil {
+		t.Fatalf("LoadBytes() error = %v", err)
+	}
+	origCount, origLoadedAt := s.Stats()
+	if origCount != 1 {
+		t.Fatalf("Stats() episodes = %d, want 1", origCount)
+	}
+	if ep, ok := s.Episode("onepace:1:1"); !ok || ep.Title != "Ep 1" {
+		t.Fatalf("Episode() = (%#v, %v), want Ep 1", ep, ok)
+	}
+
+	cases := []struct {
+		name      string
+		cat       []byte
+		meta      []byte
+		idx       []byte
+		wantErrIs error
+	}{
+		{name: "invalid catalog json", cat: []byte("{bad"), meta: metaJSON, idx: idxJSON},
+		{name: "invalid meta json", cat: catJSON, meta: []byte("{bad"), idx: idxJSON},
+		{name: "invalid index json", cat: catJSON, meta: metaJSON, idx: []byte("{bad")},
+		{
+			name:      "empty episodes",
+			cat:       catJSON,
+			meta:      metaJSON,
+			idx:       []byte(`{"schemaVersion":1,"episodes":{}}`),
+			wantErrIs: ErrEmptyIndex,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := s.LoadBytes(tc.cat, tc.meta, tc.idx)
+			if err == nil {
+				t.Fatal("LoadBytes() error = nil, want error")
+			}
+			if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+				t.Fatalf("LoadBytes() error = %v, want errors.Is(%v)", err, tc.wantErrIs)
+			}
+			gotCount, gotLoadedAt := s.Stats()
+			if gotCount != origCount || !gotLoadedAt.Equal(origLoadedAt) {
+				t.Fatalf("Stats() changed: got (%d, %v), want (%d, %v)", gotCount, gotLoadedAt, origCount, origLoadedAt)
+			}
+			if ep, ok := s.Episode("onepace:1:1"); !ok || ep.Title != "Ep 1" {
+				t.Fatalf("previous snapshot lost: (%#v, %v)", ep, ok)
+			}
+		})
+	}
+}

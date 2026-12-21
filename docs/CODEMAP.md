@@ -1,6 +1,6 @@
 # Code Map — `onepace-debrid`
 
-> **Status:** Covers implemented packages, Docker, and GitHub Actions workflows through **Slice 5.1**. Unbuilt items are listed separately under [Planned Packages](#planned-packages-not-yet-implemented).
+> **Status:** Covers implemented packages, Cloudflare Pages static feed config, Docker, and GitHub Actions workflows (`v0.2.0`).
 
 ## Repository Root
 
@@ -9,8 +9,9 @@
 | `go.mod`, `go.sum` | Module `github.com/vasujain275/onepace-debrid` (Go `1.26.0`; `godotenv` `v1.5.1`, `github.com/a-h/templ` `v0.3.1118`, and `github.com/go-chi/chi/v5` `v5.5.0` direct). |
 | `Taskfile.yaml`, `.air.toml`, `.env.example`, `.gitignore` | Local task runner, live-reload config, env template, and ignore rules (`bin/`, `cache/`, `.env`, `scripts/subtitles/`). |
 | `Dockerfile`, `.dockerignore`, `docker-compose.yaml` | Multi-stage static image (`golang:1.26-alpine` → `alpine:3.21`, UID `10001`, `/healthz`, `17MB`), build exclusions, and Compose service definition. |
-| `VERSION` | Single-line release version (currently `v0.1.0`); changes on `main` trigger GHCR release automation. |
-| `.github/workflows/ci.yml`, `.github/workflows/scrape.yml`, `.github/workflows/release-version.yml` | CI verification (`contents: read`: `templ` drift, `gofmt`, `vet`, `-race`, build, Docker), hourly catalog scrape (`contents: write`, FFmpeg, optional reload webhook), and versioned multi-arch GHCR release (`linux/amd64,linux/arm64`, annotated tag, GitHub Release, stable `:latest` promotion). |
+| `VERSION` | Single-line release version (currently `v0.2.0`); changes on `main` trigger GHCR release automation. |
+| `wrangler.toml`, `cf-pages/` | Cloudflare Pages project config (`onepace-data`, output `./dist-pages`) and static publishing assets (`_headers`, `index.html`). |
+| `.github/workflows/ci.yml`, `.github/workflows/scrape.yml`, `.github/workflows/release-version.yml` | CI verification (`contents: read`: `templ` drift, `gofmt`, `vet`, `-race`, build, Docker), 6-hour catalog scrape & Cloudflare Pages Direct Upload (`contents: read, deployments: write`, FFmpeg, optional `stdin` Bearer reload webhook), and versioned multi-arch GHCR release (`linux/amd64,linux/arm64`, annotated tag, GitHub Release, stable `:latest` promotion). |
 | `config/arcs.json` | Seeded ordered arc-title → episode-ID-prefix map (37 arcs; JSON key order defines `season` numbers). |
 | `config/kai.json` | Seeded One Piece Kai batch dataset (83 entries; placeholder `"Natural Born King"` at index `66` preserves `fileIdx`). |
 | `catalog/series/seriesCatalog.json` | Seeded Stremio series catalog payload. |
@@ -22,7 +23,7 @@
 | File | Responsibility & Key Symbols |
 |---|---|
 | [`cmd/onepace/main.go`](../cmd/onepace/main.go) | Loads optional `.env`; implements `version`, `serve` (calls `NewApplication` + `app.Run` with `SIGINT`/`SIGTERM`), and `scrape` (`GOOGLE_API_KEY`, `DATA_DIR`, `SUBTITLES_DIR`, `RSS_URL`, `RSS_ENABLED`, `LOG_LEVEL`, `LOG_FORMAT`, `SIGINT`/`SIGTERM`). |
-| [`cmd/onepace/api.go`](../cmd/onepace/api.go) | `Application`, `NewApplication(version)` (env config with `TRUST_PROXY=true`, `RATE_LIMIT_PLAY_RPM=60`, `RATE_LIMIT_CONFIGURE_RPM=20`; `CONFIG_SECRET` warning, `Store.Load`, `torbox.Client`, `debrid.Cache`, `ConfigureLimiter`, `PlayLimiter`, `configureHandler` mounted before `addonHandler`), and `Run(ctx)` (`SIGHUP` reload, `10s`/`30s`/`120s` timeouts, `30s` graceful shutdown, `ConfigureLimiter.Stop()`, `PlayLimiter.Stop()`). |
+| [`cmd/onepace/api.go`](../cmd/onepace/api.go) | `Application`, `NewApplication(version)` (env config with `TRUST_PROXY=true`, `RATE_LIMIT_PLAY_RPM=60`, `RATE_LIMIT_CONFIGURE_RPM=20`, `REMOTE_DATA_URL`, `REMOTE_SYNC_INTERVAL=6h`; `CONFIG_SECRET` warning, optional local warm-load + `RemoteSyncer.Sync` / `Store.Load`, `torbox.Client`, `debrid.Cache`, `ConfigureLimiter`, `PlayLimiter`, `configureHandler` mounted before `addonHandler`), and `Run(ctx)` (background `RemoteSyncer.Start`, `SIGHUP` reload, `10s`/`30s`/`120s` timeouts, `30s` graceful shutdown, `ConfigureLimiter.Stop()`, `PlayLimiter.Stop()`). |
 
 ### `internal/env`
 
@@ -44,8 +45,10 @@
 | File | Responsibility & Key Symbols |
 |---|---|
 | [`internal/catalog/types.go`](../internal/catalog/types.go) | Shared JSON contracts for scraper and server: `Index`, `EpisodeEntry`, `StreamVariant`, `SubtitleRef`, `CatalogResponse`, `CatalogItem`, `MetaResponse`, `Meta`, `Video`. |
-| [`internal/catalog/store.go`](../internal/catalog/store.go) | `Store` backed by `atomic.Pointer[snapshot]`, `NewStore`, `Load(dataDir)` (reads `catalog/series/seriesCatalog.json`, `meta/series/onepace.json`, `data/index.json`; validates non-empty `Episodes`; preserves previous snapshot on failed reload), lock-free nil-safe reads (`Catalog`, `Meta`, `Episode`, `Variant`, `Stats`, `Loaded`), sentinels `ErrNotLoaded`, `ErrEmptyIndex`. |
+| [`internal/catalog/store.go`](../internal/catalog/store.go) | `Store` backed by `atomic.Pointer[snapshot]`, `NewStore`, `Load(dataDir)` and `LoadBytes(catalog, meta, index)` (validates non-empty `Episodes`; preserves previous snapshot on failed reload), lock-free nil-safe reads (`Catalog`, `Meta`, `Episode`, `Variant`, `Stats`, `Loaded`), sentinels `ErrNotLoaded`, `ErrEmptyIndex`. |
 | [`internal/catalog/store_test.go`](../internal/catalog/store_test.go) | Unit tests covering loading, atomic swap/failed-reload preservation, concurrent reads/reloads, search filtering, and variant fallback. |
+| [`internal/catalog/remote.go`](../internal/catalog/remote.go) | `RemoteManifest`, `RemoteManifestFile`, `RemoteSyncer` (`NewRemoteSyncer`, `Sync`, `Start`): fetches `version.json` with `If-None-Match` (`ETag`), verifies lowercase SHA-256 digests, hot-swaps `Store.LoadBytes`, best-effort atomic cache persistence to `CacheDir`, and jittered polling loop. |
+| [`internal/catalog/remote_test.go`](../internal/catalog/remote_test.go) | Unit tests covering `ETag` `304`, SHA-256 verification/mismatch preservation, manifest validation, cache writes, and `Start` cancellation. |
 
 ### `internal/assets`
 
@@ -75,7 +78,7 @@
 | [`internal/scraper/rss.go`](../internal/scraper/rss.go) | One Pace RSS XML parser/indexer (`ParseRSS`, `RSSIndex`, `EpisodeCutKey`, `LookupByEpisode`, `LookupExtendedCut`, `BatchItems`, `outdated` filtering, first-key preservation, short ` Extended` suffix, arc-batch detection) and gracefully degrading `RSSClient`. |
 | [`internal/scraper/subtitles.go`](../internal/scraper/subtitles.go) | `ffmpeg` ASS→SRT converter (`SubtitleConverter`, `FFmpegRunner`, 12 `LangCodes`), `StripASSTags`, relative `static/` paths, and `CleanStaleSubtitles`. |
 | [`internal/scraper/kai.go`](../internal/scraper/kai.go) | `KaiEpisode`, `KaiDataset`, `LoadKaiDataset`, `LoadArcPrefixes`, and legacy-parity `GetCoveredAnimeEpisodes` (with `\u00a0`/`\u202f` NBSP normalization). |
-| [`internal/scraper/runner.go`](../internal/scraper/runner.go) | End-to-end orchestrator (`Run`, `ScrapeOptions`, `ScrapeSummary`, `parseArcOrder`, `canonicalArcName`, lazy `batchIndex`, 4-step torrent resolution, extended cuts w/ alias fallback, Kai gap-fill, atomic `data/index.json` + `meta/series/onepace.json` writes). |
+| [`internal/scraper/runner.go`](../internal/scraper/runner.go) | End-to-end orchestrator (`Run`, `ScrapeOptions`, `ScrapeSummary`, `parseArcOrder`, `canonicalArcName`, lazy `batchIndex`, 4-step torrent resolution, extended cuts w/ alias fallback, Kai gap-fill, atomic `data/index.json`, `meta/series/onepace.json`, and SHA-256 `version.json` writes). |
 | `internal/scraper/*_test.go` + `testdata/rss_sample.xml` | Unit tests for Sheets, Nyaa, torrent bencode, RSS, subtitles, Kai, and runner orchestration. |
 
 ### `internal/debrid`
@@ -133,11 +136,5 @@
 | [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md) | Architectural decisions, request lifecycle, route table, and component status. |
 | [`docs/SECURITY.md`](./SECURITY.md) | Config token wire format, `CONFIG_SECRET`, `ADDON_PASSWORD`, TorBox/cache isolation, addon & configure HTTP controls. |
 | [`docs/DATA-PIPELINE.md`](./DATA-PIPELINE.md) | End-to-end scraper pipeline, live-upstream fixes, invariants, failure modes, and Live Parity v3 results. |
-| [`docs/OPERATIONS.md`](./OPERATIONS.md) | Runtime env vars (`serve` & `scrape`), startup warnings, `SIGHUP` and `POST /admin/reload`, `task templ`, health check, Docker/Compose, GitHub Actions, and reverse-proxy HTTPS checklist. |
+| [`docs/OPERATIONS.md`](./OPERATIONS.md) | Runtime env vars (`serve` & `scrape`), startup warnings, `SIGHUP` and `POST /admin/reload`, `task templ`, health check, Docker/Compose, Cloudflare Pages feed, GitHub Actions, and reverse-proxy HTTPS checklist. |
 | [`docs/CODEMAP.md`](./CODEMAP.md) | This file. |
-
-## Planned Packages (Not Yet Implemented)
-
-| Slice | Path | Planned Role |
-|---|---|---|
-| 5.2 | E2E tests, `docs/QA-CHECKLIST.md` | End-to-end acceptance suite and manual Stremio/Nuvio QA docs. |

@@ -40,22 +40,44 @@ func NewStore() *Store {
 // index is non-empty, and atomically swaps the in-memory snapshot. If any step
 // fails, the previous snapshot remains untouched.
 func (s *Store) Load(dataDir string) error {
+	catPath := filepath.Join(dataDir, "catalog", "series", "seriesCatalog.json")
+	catBytes, err := os.ReadFile(catPath)
+	if err != nil {
+		return fmt.Errorf("catalog: read %s: %w", catPath, err)
+	}
+	metaPath := filepath.Join(dataDir, "meta", "series", "onepace.json")
+	metaBytes, err := os.ReadFile(metaPath)
+	if err != nil {
+		return fmt.Errorf("catalog: read %s: %w", metaPath, err)
+	}
+	idxPath := filepath.Join(dataDir, "data", "index.json")
+	idxBytes, err := os.ReadFile(idxPath)
+	if err != nil {
+		return fmt.Errorf("catalog: read %s: %w", idxPath, err)
+	}
+	return s.LoadBytes(catBytes, metaBytes, idxBytes)
+}
+
+// LoadBytes decodes catalog, meta, and index JSON payloads, validates the index
+// is non-empty, and atomically swaps the in-memory snapshot. If any step fails,
+// the previous snapshot remains untouched.
+func (s *Store) LoadBytes(catalogJSON, metaJSON, indexJSON []byte) error {
 	var cat CatalogResponse
-	if err := readJSON(filepath.Join(dataDir, "catalog", "series", "seriesCatalog.json"), &cat); err != nil {
-		return err
+	if err := json.Unmarshal(catalogJSON, &cat); err != nil {
+		return fmt.Errorf("catalog: decode catalog: %w", err)
 	}
 	if cat.Metas == nil {
 		cat.Metas = []CatalogItem{}
 	}
 
 	var meta MetaResponse
-	if err := readJSON(filepath.Join(dataDir, "meta", "series", "onepace.json"), &meta); err != nil {
-		return err
+	if err := json.Unmarshal(metaJSON, &meta); err != nil {
+		return fmt.Errorf("catalog: decode meta: %w", err)
 	}
 
 	var idx Index
-	if err := readJSON(filepath.Join(dataDir, "data", "index.json"), &idx); err != nil {
-		return err
+	if err := json.Unmarshal(indexJSON, &idx); err != nil {
+		return fmt.Errorf("catalog: decode index: %w", err)
 	}
 	if len(idx.Episodes) == 0 {
 		return ErrEmptyIndex
@@ -168,15 +190,4 @@ func matchesCatalogItem(item CatalogItem, needle string) bool {
 		}
 	}
 	return false
-}
-
-func readJSON[T any](path string, dst *T) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("catalog: read %s: %w", path, err)
-	}
-	if err := json.Unmarshal(data, dst); err != nil {
-		return fmt.Errorf("catalog: decode %s: %w", path, err)
-	}
-	return nil
 }

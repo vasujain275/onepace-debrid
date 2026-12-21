@@ -3,6 +3,8 @@ package scraper
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -374,6 +376,8 @@ func TestRunFullScrape(t *testing.T) {
 	if meta.Meta.Videos[0].Season != 1 || meta.Meta.Videos[2].Season != 2 {
 		t.Fatalf("unexpected season ordering: %+v", meta.Meta.Videos)
 	}
+
+	assertVersionManifest(t, dataDir, len(idx.Episodes), false)
 }
 
 func TestRunErrorsAndGracefulDegradation(t *testing.T) {
@@ -651,6 +655,99 @@ func TestRunLiveFormatCRC32BatchAndArcAlias(t *testing.T) {
 	}
 	if len(al2.Variants[0].Trackers) != 2 {
 		t.Fatalf("expected merged batch trackers on AL_2, got %v", al2.Variants[0].Trackers)
+	}
+}
+
+func TestRunVersionManifestIncludesSeriesCatalog(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "out")
+	catalogPath := filepath.Join(dataDir, filepath.FromSlash(catalogRelPath))
+	if err := os.MkdirAll(filepath.Dir(catalogPath), 0o755); err != nil {
+		t.Fatalf("mkdir catalog dir: %v", err)
+	}
+	if err := os.WriteFile(catalogPath, []byte(`{"metas":[{"id":"onepace","type":"series"}]}`+"\n"), 0o644); err != nil {
+		t.Fatalf("write seriesCatalog.json: %v", err)
+	}
+
+	arcsPath, kaiPath := writeTestConfigs(t, tmp, KaiDataset{})
+	const h = "1111111111111111111111111111111111111111"
+	_, err := Run(context.Background(), ScrapeOptions{
+		DataDir:  dataDir,
+		ArcsPath: arcsPath,
+		KaiPath:  kaiPath,
+		Sheets: &fakeSheets{
+			episodes: []SheetEpisode{
+				{Arc: "Romance Dawn", Number: 1, Title: "Ep 1", Download: SheetDownload{CRC32: "AAAAAAAA", NyaaURL: "https://nyaa.example/view/1"}},
+			},
+		},
+		Nyaa: &fakeNyaa{
+			resolved: map[string]struct{ id, hash string }{
+				"https://nyaa.example/view/1": {id: "1", hash: h},
+			},
+		},
+		Torrents: &fakeTorrents{
+			byHash: map[string]*TorrentInfo{
+				h: {InfoHash: h, Files: []TorrentFile{{Index: 0, Name: "ep [AAAAAAAA].mkv", Size: 10}}},
+			},
+		},
+		Subtitles: &fakeSubtitles{},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	assertVersionManifest(t, dataDir, 1, true)
+}
+
+func assertVersionManifest(t *testing.T, dataDir string, wantEpisodes int, wantCatalog bool) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dataDir, "version.json"))
+	if err != nil {
+		t.Fatalf("read version.json: %v", err)
+	}
+	var manifest DataVersionManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatalf("unmarshal version.json: %v", err)
+	}
+	if manifest.SchemaVersion != 1 {
+		t.Fatalf("version.json schemaVersion = %d, want 1", manifest.SchemaVersion)
+	}
+	if manifest.GeneratedAt == "" {
+		t.Fatal("version.json generatedAt is empty")
+	}
+	if manifest.Episodes != wantEpisodes {
+		t.Fatalf("version.json episodes = %d, want %d", manifest.Episodes, wantEpisodes)
+	}
+
+	wantPaths := []string{indexRelPath, metaRelPath}
+	if wantCatalog {
+		wantPaths = append(wantPaths, catalogRelPath)
+	} else if _, ok := manifest.Files[catalogRelPath]; ok {
+		t.Fatalf("unexpected %s entry when file is absent", catalogRelPath)
+	}
+	if len(manifest.Files) != len(wantPaths) {
+		t.Fatalf("len(version.json files) = %d, want %d (%v)", len(manifest.Files), len(wantPaths), manifest.Files)
+	}
+	for _, rel := range wantPaths {
+		entry, ok := manifest.Files[rel]
+		if !ok {
+			t.Fatalf("missing %s in version.json files", rel)
+		}
+		if entry.Path != rel {
+			t.Fatalf("entry.Path = %q, want %q", entry.Path, rel)
+		}
+		disk, err := os.ReadFile(filepath.Join(dataDir, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		sum := sha256.Sum256(disk)
+		wantHash := hex.EncodeToString(sum[:])
+		if entry.SHA256 != wantHash {
+			t.Fatalf("%s sha256 = %q, want %q", rel, entry.SHA256, wantHash)
+		}
+		if entry.Size != int64(len(disk)) {
+			t.Fatalf("%s size = %d, want %d", rel, entry.Size, len(disk))
+		}
 	}
 }
 

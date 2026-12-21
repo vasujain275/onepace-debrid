@@ -35,6 +35,7 @@ type Handler struct {
 	AdminReloadToken string
 	DataDir          string
 	PlayLimiter      *middleware.RateLimiter
+	ReloadFunc       func(ctx context.Context) error
 }
 
 // Mount registers health, manifest, static asset, admin reload, tokenized /c/{token},
@@ -278,7 +279,13 @@ func (h *Handler) handleAdminReload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.Service.Store.Load(h.DataDir); err != nil {
+	var err error
+	if h.ReloadFunc != nil {
+		err = h.ReloadFunc(r.Context())
+	} else {
+		err = h.Service.Store.Load(h.DataDir)
+	}
+	if err != nil {
 		h.Service.logger().Error("admin reload failed", "error", err.Error())
 		writeError(w, http.StatusInternalServerError, "reload failed")
 		return
