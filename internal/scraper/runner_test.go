@@ -527,3 +527,144 @@ func TestRunErrorsAndGracefulDegradation(t *testing.T) {
 		}
 	})
 }
+
+func TestRunLiveFormatCRC32BatchAndArcAlias(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "out")
+	arcsPath := filepath.Join(tmp, "arcs.json")
+	arcsJSON := "{\n  \"Romance Dawn\": \"RO\",\n  \"Arabasta\": \"AL\"\n}\n"
+	if err := os.WriteFile(arcsPath, []byte(arcsJSON), 0o644); err != nil {
+		t.Fatalf("write arcs.json: %v", err)
+	}
+	kaiPath := filepath.Join(tmp, "kai.json")
+	if err := os.WriteFile(kaiPath, []byte(`{"infoHash":"","episodes":[]}`), 0o644); err != nil {
+		t.Fatalf("write kai.json: %v", err)
+	}
+
+	const (
+		hashSingle = "1111111111111111111111111111111111111111"
+		hashBatch  = "2222222222222222222222222222222222222222"
+	)
+
+	rssIdx := NewRSSIndex()
+	singleItem := RSSItem{
+		Title:          "[One Pace][1-2] Romance Dawn 01 [1080p][AAAA1111].mkv",
+		InfoHash:       hashSingle,
+		CRC32:          "AAAA1111",
+		TorrentURL:     "https://rss.example/ro1.torrent",
+		Resolution:     "1080p",
+		AudioTracks:    []string{"ja"},
+		SubtitleTracks: []string{"en"},
+		Trackers:       []string{"udp://tracker-single:80"},
+		Cut:            "regular",
+		ArcTitle:       "Romance Dawn",
+		EpisodeNumber:  1,
+	}
+	batchItem := RSSItem{
+		Title:          "[One Pace][155-217] Arabasta [1080p]",
+		InfoHash:       hashBatch,
+		TorrentURL:     "https://rss.example/al-batch.torrent",
+		Resolution:     "1080p",
+		AudioTracks:    []string{"ja", "en"},
+		SubtitleTracks: []string{"en"},
+		Trackers:       []string{"udp://tracker-batch:80"},
+		Cut:            "regular",
+		IsBatch:        true,
+	}
+	rssIdx.Items = []RSSItem{singleItem, batchItem}
+	rssIdx.ByInfoHash[hashSingle] = singleItem
+	rssIdx.ByCRC32["AAAA1111"] = singleItem
+	rssIdx.ByInfoHash[hashBatch] = batchItem
+
+	fetchCounts := make(map[string]int)
+	torrents := &countingFakeTorrents{
+		counts: fetchCounts,
+		byHash: map[string]*TorrentInfo{
+			hashSingle: {
+				InfoHash: hashSingle,
+				Files:    []TorrentFile{{Index: 0, Name: "[One Pace][1-2] Romance Dawn 01 [AAAA1111].mkv", Size: 100}},
+				Trackers: []string{"udp://tracker-t1:80"},
+			},
+			hashBatch: {
+				InfoHash: hashBatch,
+				Files: []TorrentFile{
+					{Index: 0, Name: "[One Pace][155-156] Arabasta 01 [BBBB1111].mkv", Size: 200},
+					{Index: 1, Name: "[One Pace][157-158] Arabasta 02 [BBBB2222].mkv", Size: 250},
+				},
+				Trackers: []string{"udp://tracker-tb:80"},
+			},
+		},
+	}
+
+	summary, err := Run(context.Background(), ScrapeOptions{
+		DataDir:    dataDir,
+		ArcsPath:   arcsPath,
+		KaiPath:    kaiPath,
+		RSSEnabled: true,
+		RSS:        &fakeRSS{idx: rssIdx},
+		Sheets: &fakeSheets{
+			episodes: []SheetEpisode{
+				{Arc: "Romance Dawn", Number: 1, Title: "RD 1", Download: SheetDownload{CRC32: "aaaa1111"}},
+				{Arc: "Alabasta", Number: 1, Title: "AL 1", Download: SheetDownload{CRC32: "BBBB1111"}},
+				{Arc: "Alabasta", Number: 2, Title: "AL 2", Download: SheetDownload{CRC32: "bbbb2222"}},
+				{Arc: "Alabasta", Number: 3, Title: "AL 3 Unmatched", Download: SheetDownload{CRC32: "99999999"}},
+			},
+		},
+		Nyaa:      &fakeNyaa{},
+		Torrents:  torrents,
+		Subtitles: &fakeSubtitles{},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if summary.OnePaceEpisodes != 3 {
+		t.Fatalf("OnePaceEpisodes = %d, want 3 (unmatched skipped)", summary.OnePaceEpisodes)
+	}
+	if fetchCounts[hashBatch] != 1 {
+		t.Fatalf("batch torrent fetched %d times, want 1", fetchCounts[hashBatch])
+	}
+	if len(summary.Warnings) == 0 {
+		t.Fatalf("expected warning for unmatched AL_3")
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dataDir, "data", "index.json"))
+	if err != nil {
+		t.Fatalf("read index.json: %v", err)
+	}
+	var idx catalog.Index
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		t.Fatalf("unmarshal index.json: %v", err)
+	}
+	if _, ok := idx.Episodes["RO_1"]; !ok {
+		t.Fatalf("expected RO_1 resolved via single RSS item")
+	}
+	al1, ok := idx.Episodes["AL_1"]
+	if !ok || al1.Season != 2 || al1.Arc != "Arabasta" {
+		t.Fatalf("expected AL_1 mapped to Arabasta season 2, got ok=%v entry=%+v", ok, al1)
+	}
+	if al1.Variants[0].InfoHash != hashBatch || al1.Variants[0].FileIdx == nil || *al1.Variants[0].FileIdx != 0 {
+		t.Fatalf("unexpected AL_1 variant: %+v", al1.Variants[0])
+	}
+	al2, ok := idx.Episodes["AL_2"]
+	if !ok || al2.Variants[0].FileIdx == nil || *al2.Variants[0].FileIdx != 1 {
+		t.Fatalf("unexpected AL_2 entry: ok=%v entry=%+v", ok, al2)
+	}
+	if len(al2.Variants[0].Trackers) != 2 {
+		t.Fatalf("expected merged batch trackers on AL_2, got %v", al2.Variants[0].Trackers)
+	}
+}
+
+type countingFakeTorrents struct {
+	byHash map[string]*TorrentInfo
+	counts map[string]int
+}
+
+func (c *countingFakeTorrents) Fetch(_ context.Context, infoHash string, _ ...string) (*TorrentInfo, error) {
+	h := strings.ToLower(infoHash)
+	c.counts[h]++
+	info, ok := c.byHash[h]
+	if !ok {
+		return nil, errors.New("torrent not found: " + h)
+	}
+	return info, nil
+}

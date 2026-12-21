@@ -260,8 +260,9 @@ func parseArcEpisodes(arcTitles []string, resp *sheetsResponse, meta map[string]
 		for rowIdx, row := range sheet.Data[0].RowData {
 			epNum := rowIdx + 1
 			torrent := cellAt(row.Values, 5)
+			crc32 := strings.ToUpper(strings.TrimSpace(torrent.FormattedValue))
 			hyperlink := strings.TrimSpace(torrent.Hyperlink)
-			if hyperlink == "" {
+			if crc32 == "" && hyperlink == "" {
 				continue
 			}
 			title := cellValue(row.Values, 0)
@@ -276,11 +277,11 @@ func parseArcEpisodes(arcTitles []string, resp *sheetsResponse, meta map[string]
 				AnimeEpisodes: cellValue(row.Values, 2),
 				ReleaseDate:   ParseReleaseDate(cellValue(row.Values, 3)),
 				Download: SheetDownload{
-					CRC32:   strings.TrimSpace(torrent.FormattedValue),
+					CRC32:   crc32,
 					NyaaURL: hyperlink,
 				},
 			}
-			if arcMeta, ok := meta[arcName]; ok {
+			if arcMeta, ok := lookupArcMeta(meta, arcName); ok {
 				if m, ok := arcMeta[epNum]; ok {
 					if m.Title != "" {
 						ep.Title = m.Title
@@ -292,6 +293,22 @@ func parseArcEpisodes(arcTitles []string, resp *sheetsResponse, meta map[string]
 		}
 	}
 	return episodes
+}
+
+func lookupArcMeta(meta map[string]map[int]EpisodeMetadata, arcName string) (map[int]EpisodeMetadata, bool) {
+	if arcMeta, ok := meta[arcName]; ok {
+		return arcMeta, true
+	}
+	target, aliased := arcAliases[strings.ToLower(strings.TrimSpace(arcName))]
+	if !aliased {
+		return nil, false
+	}
+	for name, arcMeta := range meta {
+		if strings.EqualFold(name, target) {
+			return arcMeta, true
+		}
+	}
+	return nil, false
 }
 
 func firstSheetRows(resp *sheetsResponse) []rowData {

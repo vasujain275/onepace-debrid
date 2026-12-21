@@ -17,6 +17,77 @@ import (
 
 const catalogSchemaVersion = 1
 
+var arcAliases = map[string]string{
+	"alabasta": "arabasta",
+}
+
+func canonicalArcName(arc string, prefixes map[string]string) (canonArc, prefix string, ok bool) {
+	if p, exists := prefixes[arc]; exists {
+		return arc, p, true
+	}
+	target, aliased := arcAliases[strings.ToLower(strings.TrimSpace(arc))]
+	if !aliased {
+		return "", "", false
+	}
+	for name, p := range prefixes {
+		if strings.EqualFold(name, target) {
+			return name, p, true
+		}
+	}
+	return "", "", false
+}
+
+type batchMatch struct {
+	item        RSSItem
+	torrentInfo *TorrentInfo
+}
+
+type batchIndex struct {
+	loaded bool
+	byCRC  map[string]batchMatch
+}
+
+func (b *batchIndex) lookup(ctx context.Context, crc32 string, rssIdx *RSSIndex, torrents TorrentStore, nyaa NyaaResolver, warn func(string, ...any)) (batchMatch, bool) {
+	if crc32 == "" {
+		return batchMatch{}, false
+	}
+	if !b.loaded {
+		b.loaded = true
+		b.byCRC = make(map[string]batchMatch)
+		seenHash := make(map[string]struct{})
+		for _, item := range rssIdx.BatchItems() {
+			h := strings.ToLower(strings.TrimSpace(item.InfoHash))
+			if h == "" {
+				continue
+			}
+			if _, seen := seenHash[h]; seen {
+				continue
+			}
+			seenHash[h] = struct{}{}
+
+			info, err := fetchTorrentWithFallback(ctx, h, item.TorrentURL, item.Link, nyaa, torrents)
+			if err != nil {
+				warn("batch torrent fetch failed; skipping batch pack",
+					"infoHash", h, "title", item.Title, "error", err)
+				continue
+			}
+			if info == nil {
+				continue
+			}
+			for _, f := range info.Files {
+				if m := crc32Pattern.FindStringSubmatch(f.Name); len(m) == 2 {
+					c := strings.ToUpper(m[1])
+					if _, exists := b.byCRC[c]; !exists {
+						b.byCRC[c] = batchMatch{item: item, torrentInfo: info}
+					}
+				}
+			}
+		}
+	}
+	m, ok := b.byCRC[crc32]
+	return m, ok
+}
+
 // EpisodeSource fetches One Pace episode rows from Google Sheets.
 type EpisodeSource interface {
 	FetchEpisodes(ctx context.Context) ([]SheetEpisode, error)
@@ -174,52 +245,111 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 	coveredAnime := make(map[int]bool)
 	maxEpBySeason := make(map[int]int, len(arcOrder))
 	keepPaths := make(map[string]bool)
+	var batches batchIndex
 
 	for _, ep := range sheetEps {
-		prefix, ok := prefixes[ep.Arc]
+		canonArc, prefix, ok := canonicalArcName(ep.Arc, prefixes)
 		if !ok {
 			return nil, fmt.Errorf("unknown arc %q for episode %d", ep.Arc, ep.Number)
 		}
-		season := seasonByArc[ep.Arc]
+		season := seasonByArc[canonArc]
 		id := fmt.Sprintf("%s_%d", prefix, ep.Number)
 		if seenIDs[id] {
 			return nil, fmt.Errorf("duplicate episode id %q", id)
 		}
 		seenIDs[id] = true
 
-		nyaaID, infoHash, err := nyaa.ResolveURL(ctx, ep.Download.NyaaURL)
-		if err != nil {
-			return nil, fmt.Errorf("resolve nyaa url for %s: %w", id, err)
-		}
-		infoHash = strings.ToLower(strings.TrimSpace(infoHash))
 		regCRC := strings.ToUpper(strings.TrimSpace(ep.Download.CRC32))
+		nyaaURL := strings.TrimSpace(ep.Download.NyaaURL)
 
-		rssItem, hasRSS := rssIdx.LookupByEpisode(infoHash, regCRC)
+		var (
+			infoHash    string
+			rssItem     RSSItem
+			hasRSS      bool
+			torrentInfo *TorrentInfo
+			resolved    bool
+		)
 
-		var downloadURLs []string
-		if u := strings.TrimSpace(rssItem.TorrentURL); u != "" {
-			downloadURLs = append(downloadURLs, u)
+		// 1. Non-outdated single-episode RSS match by CRC32.
+		if regCRC != "" {
+			if item, ok := rssIdx.ByCRC32[regCRC]; ok && !item.Outdated && !item.IsBatch && strings.TrimSpace(item.InfoHash) != "" {
+				h := strings.ToLower(strings.TrimSpace(item.InfoHash))
+				if nyaaURL == "" {
+					info, fetchErr := fetchTorrentWithFallback(ctx, h, item.TorrentURL, item.Link, nyaa, torrents)
+					if fetchErr != nil {
+						warn("rss torrent fetch failed; trying fallbacks",
+							"id", id, "crc32", regCRC, "infoHash", h, "error", fetchErr)
+					} else {
+						infoHash, rssItem, hasRSS, torrentInfo, resolved = h, item, true, info, true
+					}
+				} else if nyaaID, _, nErr := nyaa.ResolveURL(ctx, nyaaURL); nErr == nil {
+					var downloadURLs []string
+					if u := strings.TrimSpace(item.TorrentURL); u != "" {
+						downloadURLs = append(downloadURLs, u)
+					}
+					if dl := strings.TrimSpace(nyaa.DownloadURL(nyaaID)); dl != "" {
+						downloadURLs = append(downloadURLs, dl)
+					}
+					if info, fetchErr := torrents.Fetch(ctx, h, downloadURLs...); fetchErr == nil {
+						infoHash, rssItem, hasRSS, torrentInfo, resolved = h, item, true, info, true
+					}
+				}
+			}
 		}
-		if dl := strings.TrimSpace(nyaa.DownloadURL(nyaaID)); dl != "" {
-			downloadURLs = append(downloadURLs, dl)
+
+		// 2. Explicit NyaaURL fallback (backwards compatibility).
+		if !resolved && nyaaURL != "" {
+			nyaaID, resolvedHash, nErr := nyaa.ResolveURL(ctx, nyaaURL)
+			if nErr != nil {
+				return nil, fmt.Errorf("resolve nyaa url for %s: %w", id, nErr)
+			}
+			h := strings.ToLower(strings.TrimSpace(resolvedHash))
+			item, ok := rssIdx.LookupByEpisode(h, regCRC)
+
+			var downloadURLs []string
+			if u := strings.TrimSpace(item.TorrentURL); u != "" {
+				downloadURLs = append(downloadURLs, u)
+			}
+			if dl := strings.TrimSpace(nyaa.DownloadURL(nyaaID)); dl != "" {
+				downloadURLs = append(downloadURLs, dl)
+			}
+
+			info, fetchErr := torrents.Fetch(ctx, h, downloadURLs...)
+			if fetchErr != nil {
+				return nil, fmt.Errorf("fetch torrent for %s (%s): %w", id, h, fetchErr)
+			}
+			infoHash, rssItem, hasRSS, torrentInfo, resolved = h, item, ok, info, true
 		}
 
-		torrentInfo, err := torrents.Fetch(ctx, infoHash, downloadURLs...)
-		if err != nil {
-			return nil, fmt.Errorf("fetch torrent for %s (%s): %w", id, infoHash, err)
+		// 3. Lazy RSS batch torrent match by uppercase CRC32.
+		if !resolved && regCRC != "" {
+			if bm, ok := batches.lookup(ctx, regCRC, rssIdx, torrents, nyaa, warn); ok {
+				infoHash = strings.ToLower(strings.TrimSpace(bm.item.InfoHash))
+				rssItem = bm.item
+				hasRSS = true
+				torrentInfo = bm.torrentInfo
+				resolved = true
+			}
+		}
+
+		// 4. Unmatched: warn and skip so Kai can fill if applicable.
+		if !resolved {
+			warn("no torrent match found for episode; skipping",
+				"id", id, "arc", canonArc, "episode", ep.Number, "crc32", regCRC)
+			continue
 		}
 
 		fileIdx, fileName, fileSize, matched := MatchCRC32(torrentInfo, regCRC)
 		if !matched {
 			warn("crc32 not found in torrent; skipping episode",
-				"id", id, "arc", ep.Arc, "episode", ep.Number, "crc32", regCRC, "infoHash", infoHash)
+				"id", id, "arc", canonArc, "episode", ep.Number, "crc32", regCRC, "infoHash", infoHash)
 			continue
 		}
 
-		subs, err := subtitles.ConvertEpisode(ctx, ep.Arc, ep.Number, id)
+		subs, err := subtitles.ConvertEpisode(ctx, canonArc, ep.Number, id)
 		if err != nil {
 			warn("subtitle conversion failed; continuing without subtitles",
-				"id", id, "arc", ep.Arc, "episode", ep.Number, "error", err)
+				"id", id, "arc", canonArc, "episode", ep.Number, "error", err)
 			subs = nil
 		}
 		for _, s := range subs {
@@ -247,11 +377,15 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 
 		variants := []catalog.StreamVariant{variant}
 
-		if extItem, hasExt := rssIdx.LookupExtendedCut(ep.Arc, ep.Number); hasExt {
+		extItem, hasExt := rssIdx.LookupExtendedCut(ep.Arc, ep.Number)
+		if !hasExt && canonArc != ep.Arc {
+			extItem, hasExt = rssIdx.LookupExtendedCut(canonArc, ep.Number)
+		}
+		if hasExt {
 			extHash := strings.ToLower(strings.TrimSpace(extItem.InfoHash))
 			extCRC := strings.ToUpper(strings.TrimSpace(extItem.CRC32))
 			if extHash != "" && (extHash != infoHash || (extCRC != "" && extCRC != regCRC)) {
-				extTorrent, extErr := fetchExtendedTorrent(ctx, extHash, extItem.TorrentURL, nyaa, torrents)
+				extTorrent, extErr := fetchTorrentWithFallback(ctx, extHash, extItem.TorrentURL, extItem.Link, nyaa, torrents)
 				if extErr != nil {
 					warn("extended cut fetch failed; keeping regular variant",
 						"id", id, "extInfoHash", extHash, "error", extErr)
@@ -295,11 +429,11 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 		}
 
 		animeEpisodes := ep.AnimeEpisodes
-		if animeEpisodes == "" && hasRSS {
+		if animeEpisodes == "" && hasRSS && !rssItem.IsBatch {
 			animeEpisodes = rssItem.AnimeEpisodes
 		}
 		var mangaChapters string
-		if hasRSS {
+		if hasRSS && !rssItem.IsBatch {
 			mangaChapters = rssItem.MangaChapters
 		}
 
@@ -312,7 +446,7 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 			ID:            id,
 			Season:        season,
 			Episode:       ep.Number,
-			Arc:           ep.Arc,
+			Arc:           canonArc,
 			Title:         ep.Title,
 			AnimeEpisodes: animeEpisodes,
 			MangaChapters: mangaChapters,
@@ -330,6 +464,10 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 			maxEpBySeason[season] = ep.Number
 		}
 		summary.OnePaceEpisodes++
+	}
+
+	if len(sheetEps) > 0 && summary.OnePaceEpisodes == 0 {
+		warn("no One Pace episodes resolved from sheet rows", "sheetEpisodes", len(sheetEps))
 	}
 
 	kaiHash := strings.ToLower(strings.TrimSpace(kai.InfoHash))
@@ -476,18 +614,31 @@ func parseArcOrder(path string) ([]string, map[string]string, error) {
 	return order, prefixes, nil
 }
 
-func fetchExtendedTorrent(ctx context.Context, extHash, torrentURL string, nyaa NyaaResolver, torrents TorrentStore) (*TorrentInfo, error) {
+func fetchTorrentWithFallback(ctx context.Context, infoHash, torrentURL, fallbackLink string, nyaa NyaaResolver, torrents TorrentStore) (*TorrentInfo, error) {
 	torrentURL = strings.TrimSpace(torrentURL)
 	var firstErr error
 	if torrentURL != "" {
-		info, err := torrents.Fetch(ctx, extHash, torrentURL)
+		info, err := torrents.Fetch(ctx, infoHash, torrentURL)
 		if err == nil {
 			return info, nil
 		}
 		firstErr = err
 	}
 
-	nyaaID, err := nyaa.LookupIDByHash(ctx, extHash)
+	fallbackLink = strings.TrimSpace(fallbackLink)
+	if fallbackLink != "" && strings.Contains(strings.ToLower(fallbackLink), "nyaa") {
+		if nyaaID, _, err := nyaa.ResolveURL(ctx, fallbackLink); err == nil {
+			if dl := strings.TrimSpace(nyaa.DownloadURL(nyaaID)); dl != "" {
+				if info, fetchErr := torrents.Fetch(ctx, infoHash, dl); fetchErr == nil {
+					return info, nil
+				} else if firstErr == nil {
+					firstErr = fetchErr
+				}
+			}
+		}
+	}
+
+	nyaaID, err := nyaa.LookupIDByHash(ctx, infoHash)
 	if err != nil {
 		if firstErr != nil {
 			return nil, fmt.Errorf("%v; nyaa fallback failed: %w", firstErr, err)
@@ -501,7 +652,7 @@ func fetchExtendedTorrent(ctx context.Context, extHash, torrentURL string, nyaa 
 		}
 		return nil, fmt.Errorf("empty nyaa download url for id %s", nyaaID)
 	}
-	return torrents.Fetch(ctx, extHash, dl)
+	return torrents.Fetch(ctx, infoHash, dl)
 }
 
 func matchExtendedFile(info *TorrentInfo, crc32 string) (fileIdx *int, fileName string, fileSize int64, ok bool) {

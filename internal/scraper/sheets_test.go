@@ -82,9 +82,9 @@ func TestFetchEpisodes_HappyPath(t *testing.T) {
 										map[string]any{},
 										map[string]any{"formattedValue": "AABBCCDD", "hyperlink": "https://nyaa.si/view/1001"},
 									}},
-									// Row 1 -> Episode 2 (missing hyperlink -> skipped)
+									// Row 1 -> Episode 2 (plain-text CRC32 only, no hyperlink -> kept!)
 									map[string]any{"values": []any{
-										map[string]any{"formattedValue": "No Link"},
+										map[string]any{"formattedValue": "Plain Text CRC"},
 										map[string]any{},
 										map[string]any{"formattedValue": "2"},
 										map[string]any{"formattedValue": "2024-01-16"},
@@ -108,6 +108,15 @@ func TestFetchEpisodes_HappyPath(t *testing.T) {
 										map[string]any{"formattedValue": "January 20, 2024"},
 										map[string]any{},
 										map[string]any{"formattedValue": "DEADBEEF", "hyperlink": "https://nyaa.si/view/1004"},
+									}},
+									// Row 4 -> Episode 5 (both CRC32 and hyperlink empty -> skipped)
+									map[string]any{"values": []any{
+										map[string]any{"formattedValue": "Empty Torrent Cell"},
+										map[string]any{},
+										map[string]any{"formattedValue": "6"},
+										map[string]any{"formattedValue": "2024-01-21"},
+										map[string]any{},
+										map[string]any{},
 									}},
 								},
 							},
@@ -190,8 +199,8 @@ func TestFetchEpisodes_HappyPath(t *testing.T) {
 		}
 	}
 
-	if len(episodes) != 3 {
-		t.Fatalf("got %d episodes, want 3: %+v", len(episodes), episodes)
+	if len(episodes) != 4 {
+		t.Fatalf("got %d episodes, want 4: %+v", len(episodes), episodes)
 	}
 
 	ep1 := episodes[0]
@@ -202,16 +211,115 @@ func TestFetchEpisodes_HappyPath(t *testing.T) {
 		t.Errorf("unexpected ep1: %+v", ep1)
 	}
 
-	ep4 := episodes[1]
+	ep2 := episodes[1]
+	if ep2.Arc != "Romance Dawn" || ep2.Number != 2 || ep2.Title != "Plain Text CRC" ||
+		ep2.Download.CRC32 != "11223344" || ep2.Download.NyaaURL != "" {
+		t.Errorf("unexpected ep2 (plain-text CRC32): %+v", ep2)
+	}
+
+	ep4 := episodes[2]
 	if ep4.Arc != "Romance Dawn" || ep4.Number != 4 || ep4.Title != "Ep 4 Sheet Title" ||
 		ep4.Overview != "" || ep4.AnimeEpisodes != "4-5" ||
 		!ep4.ReleaseDate.Equal(time.Date(2024, 1, 20, 0, 0, 0, 0, time.UTC)) {
 		t.Errorf("unexpected ep4: %+v", ep4)
 	}
 
-	epSpec := episodes[2]
+	epSpec := episodes[3]
 	if epSpec.Arc != "O'Brien's Arc" || epSpec.Number != 1 || !epSpec.ReleaseDate.IsZero() {
 		t.Errorf("unexpected special arc episode: %+v", epSpec)
+	}
+}
+
+func TestParseArcEpisodes_PlainTextCRC32Normalization(t *testing.T) {
+	resp := &sheetsResponse{
+		Sheets: []sheetData{
+			{
+				Properties: sheetProperties{Title: "Alabasta"},
+				Data: []gridData{
+					{
+						RowData: []rowData{
+							{Values: []cellData{
+								{FormattedValue: "Ep 1"},
+								{},
+								{FormattedValue: "92-93"},
+								{FormattedValue: "2024-05-01"},
+								{},
+								{FormattedValue: "  deadbeef  "},
+							}},
+							{Values: []cellData{
+								{FormattedValue: "Ep 2 empty"},
+								{},
+								{FormattedValue: "94"},
+								{FormattedValue: "2024-05-02"},
+								{},
+								{FormattedValue: "   ", Hyperlink: ""},
+							}},
+							{Values: []cellData{
+								{FormattedValue: "Ep 3 link only"},
+								{},
+								{FormattedValue: "95"},
+								{FormattedValue: "2024-05-03"},
+								{},
+								{FormattedValue: "", Hyperlink: "https://nyaa.si/view/3003"},
+							}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	eps := parseArcEpisodes([]string{"Alabasta"}, resp, nil)
+	if len(eps) != 2 {
+		t.Fatalf("got %d episodes, want 2: %+v", len(eps), eps)
+	}
+	if eps[0].Number != 1 || eps[0].Download.CRC32 != "DEADBEEF" || eps[0].Download.NyaaURL != "" {
+		t.Errorf("unexpected eps[0]: %+v", eps[0])
+	}
+	if eps[1].Number != 3 || eps[1].Download.CRC32 != "" || eps[1].Download.NyaaURL != "https://nyaa.si/view/3003" {
+		t.Errorf("unexpected eps[1]: %+v", eps[1])
+	}
+}
+
+func TestParseArcEpisodes_AlabastaMergesArabastaMeta(t *testing.T) {
+	resp := &sheetsResponse{
+		Sheets: []sheetData{
+			{
+				Properties: sheetProperties{Title: "Alabasta"},
+				Data: []gridData{
+					{
+						RowData: []rowData{
+							{Values: []cellData{
+								{FormattedValue: "Sheet Fallback Title"},
+								{},
+								{FormattedValue: "92-93"},
+								{FormattedValue: "2024-05-01"},
+								{},
+								{FormattedValue: "DEADBEEF"},
+							}},
+						},
+					},
+				},
+			},
+		},
+	}
+	meta := map[string]map[int]EpisodeMetadata{
+		"Arabasta": {
+			1: {
+				Arc:      "Arabasta",
+				Episode:  1,
+				Title:    "The Straw Hats Arrive",
+				Overview: "Luffy lands in Nanohana.",
+			},
+		},
+	}
+
+	eps := parseArcEpisodes([]string{"Alabasta"}, resp, meta)
+	if len(eps) != 1 {
+		t.Fatalf("got %d episodes, want 1", len(eps))
+	}
+	if eps[0].Title != "The Straw Hats Arrive" || eps[0].Overview != "Luffy lands in Nanohana." {
+		t.Errorf("expected Arabasta meta merged, got title=%q overview=%q", eps[0].Title, eps[0].Overview)
 	}
 }
 

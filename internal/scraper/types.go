@@ -63,6 +63,7 @@ type RSSItem struct {
 	AnimeEpisodes  string
 	Trackers       []string
 	IsBatch        bool
+	Outdated       bool
 	ArcTitle       string
 	EpisodeNumber  int
 }

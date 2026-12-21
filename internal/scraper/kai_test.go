@@ -19,6 +19,7 @@ func TestGetCoveredAnimeEpisodes(t *testing.T) {
 		{name: "comma space and no space", raw: "1-3, 19,504", want: []int{1, 2, 3, 19, 504}},
 		{name: "dedupes overlap", raw: "1-3, 2-4", want: []int{1, 2, 3, 4}},
 		{name: "ep prefix intro and newlines", raw: "Ep. 1-2 (Intro),\nEp. 5\n", want: []int{1, 2, 5}},
+		{name: "nbsp and narrow nbsp normalized", raw: "Ep.\u00a092-93,\u00a094\u202f(Intro)", want: []int{92, 93, 94}},
 		{
 			name: "all six specials skipped",
 			raw:  "Episode of Nami, Episode of Luffy, Episode of Merry, Episode of Sabo, Episode of East Blue, Episode of Sky Island, 10",

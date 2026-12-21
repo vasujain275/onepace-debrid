@@ -341,3 +341,122 @@ func assertEmptyIndexAndWarn(t *testing.T, idx *RSSIndex, logs string) {
 		t.Errorf("expected warning log, got %q", logs)
 	}
 }
+
+func TestRSSOutdatedDuplicateAndArcBatch(t *testing.T) {
+	feed := `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torrent="http://xmlns.ezrss.it/0.1/">
+  <channel>
+    <item>
+      <title>[One Pace][1-2] Romance Dawn 01 [1080p][11111111].mkv</title>
+      <category>cut/regular</category>
+      <torrent:infoHash>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</torrent:infoHash>
+    </item>
+    <item>
+      <title>[One Pace][1-2] Romance Dawn 01 [1080p][22222222].mkv</title>
+      <category>cut/regular</category>
+      <torrent:infoHash>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</torrent:infoHash>
+    </item>
+    <item>
+      <title>[One Pace][1-2] Romance Dawn 01 [720p][33333333].mkv</title>
+      <category>Outdated</category>
+      <category>cut/regular</category>
+      <torrent:infoHash>cccccccccccccccccccccccccccccccccccccccc</torrent:infoHash>
+    </item>
+    <item>
+      <title>[One Pace][1-7] Romance Dawn [1080p]</title>
+      <category>cut/regular</category>
+      <enclosure type="application/x-bittorrent" url="https://onepace.net/torrents/rd-batch.torrent"/>
+      <torrent:infoHash>dddddddddddddddddddddddddddddddddddddddd</torrent:infoHash>
+    </item>
+    <item>
+      <title>[One Pace][8-21] Orange Town [1080p]</title>
+      <category>outdated</category>
+      <torrent:infoHash>eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee</torrent:infoHash>
+    </item>
+    <item>
+      <title>[One Pace][22-41] Syrup Village [1080p]</title>
+      <category>cut/regular</category>
+    </item>
+  </channel>
+</rss>`
+
+	idx, err := ParseRSS([]byte(feed))
+	if err != nil {
+		t.Fatalf("ParseRSS() error: %v", err)
+	}
+
+	// Outdated item kept in Items with flag, excluded from all indexes.
+	if !idx.Items[2].Outdated {
+		t.Errorf("expected Items[2].Outdated = true")
+	}
+	if _, ok := idx.ByInfoHash["cccccccccccccccccccccccccccccccccccccccc"]; ok {
+		t.Errorf("outdated infoHash should not be indexed")
+	}
+	if _, ok := idx.ByCRC32["33333333"]; ok {
+		t.Errorf("outdated CRC32 should not be indexed")
+	}
+
+	// Duplicate non-outdated (arc, ep, cut) keeps first/newest.
+	key := EpisodeCutKey{Arc: "romance dawn", Episode: 1, Cut: "regular"}
+	got, ok := idx.ByEpisodeCut[key]
+	if !ok {
+		t.Fatalf("expected ByEpisodeCut[%+v] present", key)
+	}
+	if got.CRC32 != "11111111" || got.InfoHash != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Errorf("expected newest duplicate (11111111), got CRC=%q hash=%q", got.CRC32, got.InfoHash)
+	}
+
+	// Arc pack without episode number/CRC32 flagged IsBatch and returned by BatchItems().
+	if !idx.Items[3].IsBatch {
+		t.Errorf("expected arc pack Items[3].IsBatch = true")
+	}
+	batches := idx.BatchItems()
+	if len(batches) != 1 {
+		t.Fatalf("len(BatchItems()) = %d, want 1: %+v", len(batches), batches)
+	}
+	if batches[0].InfoHash != "dddddddddddddddddddddddddddddddddddddddd" {
+		t.Errorf("BatchItems()[0].InfoHash = %q, want rd batch hash", batches[0].InfoHash)
+	}
+}
+
+func TestRSSExtendedShortAndWanoActBatch(t *testing.T) {
+	feed := `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torrent="http://xmlns.ezrss.it/0.1/">
+  <channel>
+    <item>
+      <title>[One Pace][1051-1052] Wano 62 Extended [1080p][3EC45BF1].mkv</title>
+      <torrent:infoHash>1111222233334444555566667777888899990000</torrent:infoHash>
+    </item>
+    <item>
+      <title>[One Pace][909-924] Wano Act 1 [720p]</title>
+      <category>cut/regular</category>
+      <torrent:infoHash>0000999988887777666655554444333322221111</torrent:infoHash>
+    </item>
+  </channel>
+</rss>`
+
+	idx, err := ParseRSS([]byte(feed))
+	if err != nil {
+		t.Fatalf("ParseRSS() error: %v", err)
+	}
+
+	ext, ok := idx.LookupExtendedCut("Wano", 62)
+	if !ok {
+		t.Fatalf("expected LookupExtendedCut(Wano, 62) to match")
+	}
+	if ext.CRC32 != "3EC45BF1" || ext.Cut != "extended" || ext.IsBatch || ext.ArcTitle != "Wano" || ext.EpisodeNumber != 62 {
+		t.Errorf("unexpected extended item: %+v", ext)
+	}
+
+	act := idx.Items[1]
+	if !act.IsBatch || act.EpisodeNumber != 0 || act.ArcTitle != "" {
+		t.Errorf("expected Wano Act 1 to be batch, got IsBatch=%v arc=%q ep=%d", act.IsBatch, act.ArcTitle, act.EpisodeNumber)
+	}
+	if _, indexed := idx.ByEpisodeCut[EpisodeCutKey{Arc: "wano act", Episode: 1, Cut: "regular"}]; indexed {
+		t.Errorf("Wano Act 1 must not be indexed in ByEpisodeCut")
+	}
+	batches := idx.BatchItems()
+	if len(batches) != 1 || batches[0].InfoHash != "0000999988887777666655554444333322221111" {
+		t.Errorf("unexpected BatchItems(): %+v", batches)
+	}
+}

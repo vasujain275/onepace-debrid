@@ -22,7 +22,7 @@ const (
 
 var (
 	crc32Pattern    = regexp.MustCompile(`\[([0-9A-Fa-f]{8})\]`)
-	rssTitlePattern = regexp.MustCompile(`^\[One Pace\]\[[^\]]+\]\s+(.+?)\s+(\d+)(?:\s*-\s*(\d+))?(?:\s*-\s*(?i:Extended Cut))?(?:\s*\[|$)`)
+	rssTitlePattern = regexp.MustCompile(`^\[One Pace\]\[[^\]]+\]\s+(.+?)\s+(\d+)(?:\s*-\s*(\d+))?(?:\s*-\s*(?i:Extended Cut)|\s+(?i:Extended))?(?:\s*\[|$)`)
 	dtOpenPattern   = regexp.MustCompile(`(?i)<dt[^>]*>`)
 	dtClosePattern  = regexp.MustCompile(`(?i)</dt>`)
 	ddPattern       = regexp.MustCompile(`(?is)^\s*<dd[^>]*>(.*?)</dd>`)
@@ -83,6 +83,20 @@ func (idx *RSSIndex) LookupExtendedCut(arcTitle string, episodeNum int) (RSSItem
 	return item, ok
 }
 
+// BatchItems returns all non-outdated batch RSS items with an infoHash.
+func (idx *RSSIndex) BatchItems() []RSSItem {
+	if idx == nil {
+		return nil
+	}
+	var out []RSSItem
+	for _, item := range idx.Items {
+		if !item.Outdated && item.IsBatch && item.InfoHash != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
 type rssFeedXML struct {
 	Channel rssChannelXML `xml:"channel"`
 }
@@ -118,12 +132,19 @@ func ParseRSS(data []byte) (*RSSIndex, error) {
 	for _, raw := range feed.Channel.Items {
 		item := convertRSSItem(raw)
 		idx.Items = append(idx.Items, item)
+		if item.Outdated {
+			continue
+		}
 
 		if item.InfoHash != "" {
-			idx.ByInfoHash[item.InfoHash] = item
+			if _, exists := idx.ByInfoHash[item.InfoHash]; !exists {
+				idx.ByInfoHash[item.InfoHash] = item
+			}
 		}
 		if item.CRC32 != "" {
-			idx.ByCRC32[item.CRC32] = item
+			if _, exists := idx.ByCRC32[item.CRC32]; !exists {
+				idx.ByCRC32[item.CRC32] = item
+			}
 		}
 		if !item.IsBatch && item.ArcTitle != "" && item.EpisodeNumber > 0 {
 			key := EpisodeCutKey{
@@ -131,7 +152,9 @@ func ParseRSS(data []byte) (*RSSIndex, error) {
 				Episode: item.EpisodeNumber,
 				Cut:     item.Cut,
 			}
-			idx.ByEpisodeCut[key] = item
+			if _, exists := idx.ByEpisodeCut[key]; !exists {
+				idx.ByEpisodeCut[key] = item
+			}
 		}
 	}
 	return idx, nil
@@ -156,15 +179,19 @@ func convertRSSItem(raw rssItemXML) RSSItem {
 		Cut:        parseCut(raw.Categories, title),
 		CRC32:      parseCRC32(title, dn, torrentFileName),
 		Trackers:   trackers,
+		Outdated:   hasCategory(raw.Categories, "outdated"),
 	}
 
 	if m := rssTitlePattern.FindStringSubmatch(title); m != nil {
-		if m[3] != "" {
+		arcTitle := strings.TrimSpace(m[1])
+		if m[3] != "" || (!item.Outdated && item.CRC32 == "" && !strings.HasSuffix(strings.ToLower(title), ".mkv")) || strings.HasSuffix(strings.ToLower(arcTitle), " act") {
 			item.IsBatch = true
 		} else if ep, err := strconv.Atoi(m[2]); err == nil {
-			item.ArcTitle = strings.TrimSpace(m[1])
+			item.ArcTitle = arcTitle
 			item.EpisodeNumber = ep
 		}
+	} else if !item.Outdated && item.CRC32 == "" {
+		item.IsBatch = true
 	}
 
 	parseDescriptionDL(raw.Description, &item)
@@ -206,6 +233,15 @@ func parseCRC32(candidates ...string) string {
 	return ""
 }
 
+func hasCategory(categories []string, target string) bool {
+	for _, cat := range categories {
+		if strings.EqualFold(strings.TrimSpace(cat), target) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseCut(categories []string, title string) string {
 	for _, cat := range categories {
 		switch strings.ToLower(strings.TrimSpace(cat)) {
@@ -215,7 +251,8 @@ func parseCut(categories []string, title string) string {
 			return "regular"
 		}
 	}
-	if strings.Contains(strings.ToLower(title), "extended cut") {
+	lower := strings.ToLower(title)
+	if strings.Contains(lower, "extended cut") || strings.Contains(lower, " extended [") || strings.HasSuffix(lower, " extended") {
 		return "extended"
 	}
 	return "regular"

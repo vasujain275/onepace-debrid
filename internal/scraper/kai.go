@@ -6,6 +6,7 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 )
 
 // KaiEpisode describes one episode entry in config/kai.json.
@@ -26,6 +27,7 @@ type KaiDataset struct {
 }
 
 var (
+	nbspReplacer = strings.NewReplacer("\u00a0", " ", "\u202f", " ")
 	epPreStripRe = regexp.MustCompile(`Ep\.\s*| \(Intro\)|\n`)
 	epSplitRe    = regexp.MustCompile(`, ?`)
 	epSingleRe   = regexp.MustCompile(`^[1-9]\d*$`)
@@ -64,7 +66,7 @@ func LoadArcPrefixes(path string) (map[string]string, error) {
 // deduplicated slice of covered anime episode numbers, matching legacy
 // scripts/utils.ts verbatim.
 func GetCoveredAnimeEpisodes(raw string) ([]int, error) {
-	cleaned := epPreStripRe.ReplaceAllString(raw, "")
+	cleaned := epPreStripRe.ReplaceAllString(nbspReplacer.Replace(raw), "")
 	tokens := epSplitRe.Split(cleaned, -1)
 
 	seen := make(map[int]bool)
