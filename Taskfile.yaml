@@ -1,0 +1,43 @@
+version: '3'
+
+tasks:
+  # templ task deferred until Slice 4.2 when templ CLI and templates are added.
+  build:
+    desc: Build the onepace binary
+    cmds:
+      - go build -o bin/onepace ./cmd/onepace
+
+  test:
+    desc: Run tests with race detector
+    cmds:
+      - go test -race ./...
+
+  vet:
+    desc: Run go vet
+    cmds:
+      - go vet ./...
+
+  fmt:
+    desc: Check Go formatting
+    cmds:
+      - gofmt -l cmd internal
+
+  lint:
+    desc: Run golangci-lint
+    cmds:
+      - golangci-lint run
+
+  run:
+    desc: Run the HTTP server
+    cmds:
+      - go run ./cmd/onepace serve
+
+  scrape:
+    desc: Run the scraper
+    cmds:
+      - go run ./cmd/onepace scrape
+
+  dev:
+    desc: Run live reload server with air
+    cmds:
+      - air

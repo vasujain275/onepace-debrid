@@ -1,0 +1,11 @@
+root = "."
+tmp_dir = "tmp"
+
+[build]
+  cmd = "go build -o bin/onepace ./cmd/onepace"
+  bin = "bin/onepace"
+  full_bin = "bin/onepace serve"
+  include_ext = ["go", "templ", "css", "html", "js"]
+  exclude_dir = ["bin", "cache", "docs", "static", "data", "meta", "catalog", "scripts"]
+  delay = 500
+  stop_on_error = true
