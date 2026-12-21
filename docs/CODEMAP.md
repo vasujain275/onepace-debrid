@@ -9,7 +9,8 @@
 | `go.mod`, `go.sum` | Module `github.com/vasujain275/onepace-debrid` (Go `1.26.0`; `godotenv` `v1.5.1`, `github.com/a-h/templ` `v0.3.1118`, and `github.com/go-chi/chi/v5` `v5.5.0` direct). |
 | `Taskfile.yaml`, `.air.toml`, `.env.example`, `.gitignore` | Local task runner, live-reload config, env template, and ignore rules (`bin/`, `cache/`, `.env`, `scripts/subtitles/`). |
 | `Dockerfile`, `.dockerignore`, `docker-compose.yaml` | Multi-stage static image (`golang:1.26-alpine` → `alpine:3.21`, UID `10001`, `/healthz`, `17MB`), build exclusions, and Compose service definition. |
-| `.github/workflows/ci.yml`, `.github/workflows/scrape.yml` | CI verification (`contents: read`: `templ` drift, `gofmt`, `vet`, `-race`, build, Docker) and hourly catalog scrape (`contents: write`, FFmpeg, optional reload webhook). |
+| `VERSION` | Single-line release version (currently `v0.1.0`); changes on `main` trigger GHCR release automation. |
+| `.github/workflows/ci.yml`, `.github/workflows/scrape.yml`, `.github/workflows/release-version.yml` | CI verification (`contents: read`: `templ` drift, `gofmt`, `vet`, `-race`, build, Docker), hourly catalog scrape (`contents: write`, FFmpeg, optional reload webhook), and versioned multi-arch GHCR release (`linux/amd64,linux/arm64`, annotated tag, GitHub Release, stable `:latest` promotion). |
 | `config/arcs.json` | Seeded ordered arc-title → episode-ID-prefix map (37 arcs; JSON key order defines `season` numbers). |
 | `config/kai.json` | Seeded One Piece Kai batch dataset (83 entries; placeholder `"Natural Born King"` at index `66` preserves `fileIdx`). |
 | `catalog/series/seriesCatalog.json` | Seeded Stremio series catalog payload. |

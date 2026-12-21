@@ -1,0 +1,229 @@
+name: Release from VERSION
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - VERSION
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-version
+  cancel-in-progress: false
+
+jobs:
+  validate-version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+      stable: ${{ steps.version.outputs.stable }}
+      image: ${{ steps.version.outputs.image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read and validate VERSION
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [[ -z "$version" ]]; then
+            echo "VERSION file is empty" >&2
+            exit 1
+          fi
+          head_version="$(git show HEAD:VERSION | tr -d '[:space:]')"
+          if [[ "$version" != "$head_version" ]]; then
+            echo "VERSION ($version) does not match HEAD:VERSION ($head_version)" >&2
+            exit 1
+          fi
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "VERSION must look like v1.2.3 or v1.2.3-rc.1. Got: $version" >&2
+            exit 1
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "stable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "stable=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+  api-image:
+    runs-on: ubuntu-latest
+    needs: validate-version
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ needs.validate-version.outputs.image }}
+          tags: |
+            type=raw,value=${{ needs.validate-version.outputs.version }}
+          labels: |
+            org.opencontainers.image.title=One Pace Debrid
+            org.opencontainers.image.description=One Pace Stremio debrid addon container image
+            org.opencontainers.image.version=${{ needs.validate-version.outputs.version }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Build and push multi-arch image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ needs.validate-version.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  publish-release:
+    runs-on: ubuntu-latest
+    needs:
+      - validate-version
+      - api-image
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create or verify git tag
+        env:
+          VERSION: ${{ needs.validate-version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git rev-parse "refs/tags/$VERSION" >/dev/null 2>&1; then
+            current_target="$(git rev-list -n 1 "refs/tags/$VERSION")"
+            if [[ "$current_target" != "$GITHUB_SHA" ]]; then
+              echo "Tag $VERSION already exists on $current_target, not $GITHUB_SHA" >&2
+              exit 1
+            fi
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$VERSION" -m "Release $VERSION"
+          git push origin "refs/tags/$VERSION"
+
+      - name: Create or update GitHub release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.validate-version.outputs.version }}
+          STABLE: ${{ needs.validate-version.outputs.stable }}
+          IMAGE: ${{ needs.validate-version.outputs.image }}
+          DIGEST: ${{ needs.api-image.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          promote=false
+          if [[ "$STABLE" == "true" ]]; then
+            git fetch --no-tags origin refs/heads/main
+            current_version="$(git show FETCH_HEAD:VERSION | tr -d '[:space:]')"
+            if [[ "$VERSION" == "$current_version" ]]; then
+              release_flags=(--prerelease=false --latest)
+              promote=true
+            else
+              echo "Leaving latest unchanged for $VERSION because main is on $current_version"
+              release_flags=(--prerelease --latest=false)
+            fi
+          else
+            release_flags=(--prerelease --latest=false)
+          fi
+          echo "promote=$promote" >> "$GITHUB_OUTPUT"
+
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          {
+            echo "Release $VERSION"
+            echo
+            echo "Container image (linux/amd64, linux/arm64):"
+            echo "- \`$IMAGE:$VERSION\`"
+            echo "- Digest: \`$DIGEST\`"
+            echo
+            echo "Source commit:"
+            echo "- $GITHUB_SHA"
+          } > "$notes_file"
+
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            if [[ "$STABLE" == "true" && "$promote" == "false" ]]; then
+              exit 0
+            fi
+            gh release edit "$VERSION" \
+              --title "$VERSION" \
+              --notes-file "$notes_file" \
+              "${release_flags[@]}"
+          else
+            gh release create "$VERSION" \
+              --title "$VERSION" \
+              --notes "$(cat "$notes_file")" \
+              --generate-notes \
+              "${release_flags[@]}" \
+              --verify-tag
+          fi
+
+      - name: Set up Docker Buildx for stable promotion
+        if: steps.release.outputs.promote == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR for stable promotion
+        if: steps.release.outputs.promote == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote the stable image to latest
+        if: steps.release.outputs.promote == 'true'
+        env:
+          VERSION: ${{ needs.validate-version.outputs.version }}
+          IMAGE: ${{ needs.validate-version.outputs.image }}
+          DIGEST: ${{ needs.api-image.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:$VERSION")"
+          test "$version_digest" = "$DIGEST"
+          docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" \
+            | jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
+          git fetch --no-tags origin refs/heads/main
+          current_version="$(git show FETCH_HEAD:VERSION | tr -d '[:space:]')"
+          if [[ "$VERSION" != "$current_version" ]]; then
+            echo "Leaving latest unchanged for $VERSION because main is on $current_version"
+            exit 0
+          fi
+          docker buildx imagetools create --prefer-index=false --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          latest_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:latest")"
+          test "$latest_digest" = "$DIGEST"
+          echo "Verified $IMAGE:$VERSION and $IMAGE:latest at $DIGEST (linux/amd64, linux/arm64)"
