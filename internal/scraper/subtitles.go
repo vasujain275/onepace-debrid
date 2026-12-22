@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,9 @@ import (
 
 	"github.com/vasujain275/onepace-debrid/internal/catalog"
 )
+
+// maxSubtitleBytes caps converted SRT output under Cloudflare Pages' 25 MiB per-file limit.
+const maxSubtitleBytes = 20 * 1024 * 1024
 
 // LangCodes maps One Pace subtitle filename language names to ISO-639-2 codes.
 // Matches legacy scripts/subtitles.ts verbatim.
@@ -141,6 +145,13 @@ func (c *SubtitleConverter) ConvertEpisode(ctx context.Context, arcTitle string,
 			return nil, fmt.Errorf("read converted subtitle %s: %w", outputPath, err)
 		}
 		stripped := StripASSTags(string(data))
+		if len(stripped) > maxSubtitleBytes {
+			if err := os.Remove(outputPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("remove oversized subtitle %s: %w", outputPath, err)
+			}
+			slog.Warn("skipping oversized subtitle", "id", id, "bytes", len(stripped), "limit", maxSubtitleBytes)
+			continue
+		}
 		if err := writeFileAtomic(outputPath, []byte(stripped)); err != nil {
 			return nil, fmt.Errorf("write stripped subtitle %s: %w", outputPath, err)
 		}

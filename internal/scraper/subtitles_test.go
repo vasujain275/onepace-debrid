@@ -189,6 +189,52 @@ func TestSubtitleConvertEpisode(t *testing.T) {
 			t.Fatalf("expected unknown language error mentioning Klingon, got %v", err)
 		}
 	})
+
+	t.Run("skips and removes oversized subtitle", func(t *testing.T) {
+		subsDir := t.TempDir()
+		staticDir := t.TempDir()
+		for _, f := range []string{
+			"[One Pace] Enies Lobby 04 [1080p] Arabic.ass",
+			"[One Pace] Enies Lobby 04 [1080p] English.ass",
+		} {
+			if err := os.WriteFile(filepath.Join(subsDir, f), []byte("ass"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		oversizedPath := filepath.Join(staticDir, "EH_4_ara.srt")
+		if err := os.WriteFile(oversizedPath, []byte("stale"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		oversized := strings.Repeat("a", maxSubtitleBytes+1)
+		c := &SubtitleConverter{
+			SubtitlesDir: subsDir,
+			StaticDir:    staticDir,
+			RunFFmpeg: func(_ context.Context, inputASS, outputSRT string) error {
+				if strings.Contains(inputASS, "Arabic") {
+					return os.WriteFile(outputSRT, []byte(oversized), 0o644)
+				}
+				return os.WriteFile(outputSRT, []byte("ok\n"), 0o644)
+			},
+		}
+
+		refs, err := c.ConvertEpisode(context.Background(), "Enies Lobby", 4, "EH_4")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		want := []catalog.SubtitleRef{{ID: "EH_4_eng", Lang: "eng", Path: "static/EH_4_eng.srt"}}
+		if !reflect.DeepEqual(refs, want) {
+			t.Fatalf("refs mismatch:\ngot:  %+v\nwant: %+v", refs, want)
+		}
+		if _, err := os.Stat(oversizedPath); !os.IsNotExist(err) {
+			t.Fatalf("expected oversized subtitle %s to be removed, stat err=%v", oversizedPath, err)
+		}
+		if _, err := os.Stat(filepath.Join(staticDir, "EH_4_eng.srt")); err != nil {
+			t.Fatalf("expected normal subtitle to remain: %v", err)
+		}
+	})
 }
 
 func TestCleanStaleSubtitles(t *testing.T) {

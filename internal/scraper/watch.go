@@ -14,16 +14,21 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	DefaultWatchBaseURL = "https://onepace.net"
-	DefaultWatchURL     = "https://onepace.net/en/watch"
-	maxWatchBodyBytes   = 16 << 20 // 16 MiB
-	defaultWatchDelay   = 200 * time.Millisecond
+	DefaultWatchBaseURL  = "https://onepace.net"
+	DefaultWatchURL      = "https://onepace.net/en/watch"
+	maxWatchBodyBytes    = 16 << 20 // 16 MiB
+	defaultWatchDelay    = 500 * time.Millisecond
+	maxWatchRetries      = 2
+	defaultRetryAfter    = 2 * time.Second
+	maxRetryAfter        = 10 * time.Second
+	maxWatchResolveWarns = 10
 )
 
 var (
@@ -375,10 +380,11 @@ type WatchClient struct {
 	Logger      *slog.Logger
 	MinInterval time.Duration
 
-	mu      sync.Mutex
-	loaded  bool
-	cache   map[string]string
-	limiter rateLimiter
+	mu        sync.Mutex
+	loaded    bool
+	cache     map[string]string
+	limiter   rateLimiter
+	warnCount int
 }
 
 // NewWatchClient returns a WatchClient configured for onepace.net/en/watch.
@@ -575,29 +581,44 @@ func (c *WatchClient) ResolvePixeldrainID(ctx context.Context, entry WatchEntry)
 		return http.ErrUseLastResponse
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		c.logger().Warn("pixeldrain request build failed", "url", targetURL, "error", err)
-		return ""
-	}
-	req.Header.Set("User-Agent", "onepace-debrid/1.0")
+	var (
+		resp *http.Response
+		err  error
+	)
+	for attempt := 0; attempt <= maxWatchRetries; attempt++ {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if reqErr != nil {
+			c.logResolveFailure(ctx, "pixeldrain request build failed", "status", 0, "slug", entry.Slug, "crc32", crc, "location", "", "error", reqErr)
+			return ""
+		}
+		req.Header.Set("User-Agent", "onepace-debrid/1.0")
 
-	resp, err := noRedirect.Do(req)
-	if err != nil {
-		c.logger().Warn("pixeldrain redirect request failed", "url", targetURL, "error", err)
-		return ""
+		resp, err = noRedirect.Do(req)
+		if err != nil {
+			c.logResolveFailure(ctx, "pixeldrain redirect request failed", "status", 0, "slug", entry.Slug, "crc32", crc, "location", "", "error", err)
+			return ""
+		}
+		if resp.StatusCode != http.StatusTooManyRequests || attempt == maxWatchRetries {
+			break
+		}
+		wait := parseRetryAfter(resp.Header.Get("Retry-After"))
+		resp.Body.Close()
+		if err := sleepWithContext(ctx, wait); err != nil {
+			c.logger().Debug("pixeldrain retry cancelled", "slug", entry.Slug, "crc32", crc, "error", err)
+			return ""
+		}
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
-		c.logger().Debug("pixeldrain redirect returned non-3xx", "url", targetURL, "status", resp.StatusCode)
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	if !isRedirectStatus(resp.StatusCode) {
+		c.logResolveFailure(ctx, "pixeldrain redirect returned non-redirect status", "status", resp.StatusCode, "slug", entry.Slug, "crc32", crc, "location", locationHost(loc))
 		return ""
 	}
 
-	loc := strings.TrimSpace(resp.Header.Get("Location"))
 	m := pixeldrainLocationRe.FindStringSubmatch(loc)
 	if len(m) != 2 {
-		c.logger().Debug("pixeldrain redirect location did not match", "url", targetURL, "location", loc)
+		c.logResolveFailure(ctx, "pixeldrain redirect location did not match", "status", resp.StatusCode, "slug", entry.Slug, "crc32", crc, "location", locationHost(loc))
 		return ""
 	}
 	id := m[1]
@@ -615,4 +636,77 @@ func (c *WatchClient) ResolvePixeldrainID(ctx context.Context, entry WatchEntry)
 		c.logger().Warn("pixeldrain cache save failed", "error", err)
 	}
 	return id
+}
+
+func (c *WatchClient) logResolveFailure(ctx context.Context, msg string, args ...any) {
+	c.mu.Lock()
+	level := slog.LevelDebug
+	if c.warnCount < maxWatchResolveWarns {
+		c.warnCount++
+		level = slog.LevelWarn
+	}
+	c.mu.Unlock()
+	c.logger().Log(ctx, level, msg, args...)
+}
+
+func isRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseRetryAfter(val string) time.Duration {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return defaultRetryAfter
+	}
+	if secs, err := strconv.Atoi(val); err == nil && secs >= 0 {
+		if secs > int(maxRetryAfter/time.Second) {
+			return maxRetryAfter
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		d := time.Until(t)
+		if d < 0 {
+			return 0
+		}
+		if d > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return d
+	}
+	return defaultRetryAfter
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func locationHost(loc string) string {
+	if loc == "" {
+		return ""
+	}
+	u, err := url.Parse(loc)
+	if err != nil {
+		return ""
+	}
+	return u.Host
 }

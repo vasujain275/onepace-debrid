@@ -1,14 +1,18 @@
 package scraper
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestParseWatchHTML(t *testing.T) {
@@ -260,5 +264,171 @@ func TestWatchClientResolvePixeldrainID(t *testing.T) {
 	}
 	if _, exists := cached["DEAD0404"]; exists {
 		t.Fatalf("404 failure leaked into cache: %+v", cached)
+	}
+}
+
+func TestWatchClientResolvePixeldrainIDRetry429(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/go/ro-429" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		http.Redirect(w, r, "https://pixeldrain.net/u/RetryOk1", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	client := &WatchClient{
+		BaseURL:     srv.URL,
+		WatchURL:    srv.URL + "/en/watch",
+		CacheDir:    t.TempDir(),
+		MinInterval: 0,
+	}
+
+	entry := WatchEntry{Slug: "ro-429", CRC32: "00000429", PixeldrainHref: "/go/ro-429?crc32=00000429"}
+	if got := client.ResolvePixeldrainID(context.Background(), entry); got != "RetryOk1" {
+		t.Fatalf("ResolvePixeldrainID(ro-429) = %q, want RetryOk1", got)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("HTTP calls = %d, want 2 (initial 429 + 1 retry)", calls.Load())
+	}
+}
+
+func TestWatchParseRetryAfter(t *testing.T) {
+	past := time.Now().Add(-time.Minute).UTC().Format(http.TimeFormat)
+	future := time.Now().Add(time.Minute).UTC().Format(http.TimeFormat)
+	tests := []struct {
+		name string
+		val  string
+		want time.Duration
+	}{
+		{"empty defaults", "", defaultRetryAfter},
+		{"invalid defaults", "bogus", defaultRetryAfter},
+		{"zero", "0", 0},
+		{"small secs", "3", 3 * time.Second},
+		{"capped secs", "60", maxRetryAfter},
+		{"overflow secs capped", "999999999999", maxRetryAfter},
+		{"past http-date", past, 0},
+		{"future http-date capped", future, maxRetryAfter},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseRetryAfter(tc.val); got != tc.want {
+				t.Fatalf("parseRetryAfter(%q) = %v, want %v", tc.val, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWatchClientResolvePixeldrainIDRetryEdgeCases(t *testing.T) {
+	var exhaustCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/go/exhaust":
+			exhaustCalls.Add(1)
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "/go/cancel":
+			w.Header().Set("Retry-After", "10")
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "/go/warn":
+			w.Header().Set("Location", "https://other.example/secret/path?token=leaked")
+			w.WriteHeader(http.StatusFound)
+		case "/go/301":
+			http.Redirect(w, r, "https://pixeldrain.net/u/Id301xxx", http.StatusMovedPermanently)
+		case "/go/303":
+			http.Redirect(w, r, "https://pixeldrain.net/u/Id303xxx", http.StatusSeeOther)
+		case "/go/307":
+			http.Redirect(w, r, "https://pixeldrain.net/u/Id307xxx", http.StatusTemporaryRedirect)
+		case "/go/308":
+			http.Redirect(w, r, "https://pixeldrain.net/u/Id308xxx", http.StatusPermanentRedirect)
+		case "/go/300":
+			w.Header().Set("Location", "https://pixeldrain.net/u/Id300xxx")
+			w.WriteHeader(http.StatusMultipleChoices)
+		case "/go/304":
+			w.Header().Set("Location", "https://pixeldrain.net/u/Id304xxx")
+			w.WriteHeader(http.StatusNotModified)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	client := &WatchClient{
+		BaseURL:     srv.URL,
+		WatchURL:    srv.URL + "/en/watch",
+		Logger:      logger,
+		MinInterval: 0,
+	}
+
+	// Retry exhaustion: initial + 2 retries = 3 calls.
+	if got := client.ResolvePixeldrainID(context.Background(), WatchEntry{Slug: "exhaust", PixeldrainHref: "/go/exhaust"}); got != "" {
+		t.Fatalf("exhausted 429 got %q, want empty", got)
+	}
+	if exhaustCalls.Load() != maxWatchRetries+1 {
+		t.Fatalf("exhausted 429 calls = %d, want %d", exhaustCalls.Load(), maxWatchRetries+1)
+	}
+
+	// Backoff context cancellation returns promptly.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if got := client.ResolvePixeldrainID(ctx, WatchEntry{Slug: "cancel", PixeldrainHref: "/go/cancel"}); got != "" {
+		t.Fatalf("cancelled 429 got %q, want empty", got)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("cancelled 429 took %v, expected prompt return", elapsed)
+	}
+
+	// Redirect statuses: 301/303/307/308 accepted; 300/304 rejected.
+	statusTests := []struct {
+		path string
+		want string
+	}{
+		{"/go/301", "Id301xxx"},
+		{"/go/303", "Id303xxx"},
+		{"/go/307", "Id307xxx"},
+		{"/go/308", "Id308xxx"},
+		{"/go/300", ""},
+		{"/go/304", ""},
+	}
+	for _, tc := range statusTests {
+		if got := client.ResolvePixeldrainID(context.Background(), WatchEntry{Slug: tc.path, PixeldrainHref: tc.path}); got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+
+	// 10-warn cap + host-only location (no path/query leak).
+	logBuf.Reset()
+	warnClient := &WatchClient{
+		BaseURL:     srv.URL,
+		WatchURL:    srv.URL + "/en/watch",
+		Logger:      logger,
+		MinInterval: 0,
+	}
+	for i := 0; i < maxWatchResolveWarns+2; i++ {
+		if got := warnClient.ResolvePixeldrainID(context.Background(), WatchEntry{Slug: "warn", CRC32: "AAAABBBB", PixeldrainHref: "/go/warn"}); got != "" {
+			t.Fatalf("unmatched location got %q, want empty", got)
+		}
+	}
+	logs := logBuf.String()
+	if got := strings.Count(logs, "level=WARN"); got != maxWatchResolveWarns {
+		t.Fatalf("WARN count = %d, want %d\nlogs:\n%s", got, maxWatchResolveWarns, logs)
+	}
+	if got := strings.Count(logs, "level=DEBUG"); got != 2 {
+		t.Fatalf("DEBUG count = %d, want 2\nlogs:\n%s", got, logs)
+	}
+	if !strings.Contains(logs, "location=other.example") {
+		t.Fatalf("expected host-only location=other.example in logs:\n%s", logs)
+	}
+	if strings.Contains(logs, "secret") || strings.Contains(logs, "token=leaked") {
+		t.Fatalf("location path/query leaked into logs:\n%s", logs)
 	}
 }
