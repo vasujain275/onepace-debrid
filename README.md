@@ -52,25 +52,26 @@ It is free to use with no account required, and nothing is saved on the server. 
 
 ## Screenshots
 
-### Desktop
+<p align="center">
+  <a href="docs/assets/screenshots/configure-desktop.png"><img src="docs/assets/screenshots/configure-desktop.png" alt="One Pace Debrid configure page on desktop" width="100%" /></a>
+</p>
+<p align="center"><sub>Configure page — desktop</sub></p>
 
-<table>
-  <tr>
-    <td align="center"><a href="docs/assets/screenshots/configure-desktop.png"><img src="docs/assets/screenshots/configure-desktop.png" width="420" alt="One Pace Debrid configure page on desktop" /></a><br /><strong>Configure</strong><br /><sub>Simple setup with optional TorBox key check</sub></td>
-    <td align="center"><a href="docs/assets/screenshots/install-card-desktop.png"><img src="docs/assets/screenshots/install-card-desktop.png" width="420" alt="One Pace Debrid install card on desktop" /></a><br /><strong>Install Card</strong><br /><sub>One-click Stremio install and copyable Nuvio link</sub></td>
-  </tr>
-</table>
+<br />
 
-### Mobile
+<p align="center">
+  <a href="docs/assets/screenshots/install-card-desktop.png"><img src="docs/assets/screenshots/install-card-desktop.png" alt="One Pace Debrid wanted-poster install card on desktop" width="100%" /></a>
+</p>
+<p align="center"><sub>Wanted-poster install card — desktop</sub></p>
 
-<table>
-  <tr>
-    <td align="center"><a href="docs/assets/screenshots/configure-mobile.png"><img src="docs/assets/screenshots/configure-mobile.png" width="210" alt="One Pace Debrid configure page on mobile" /></a><br /><strong>Configure</strong><br /><sub>Clean layout on small screens</sub></td>
-    <td align="center"><a href="docs/assets/screenshots/install-card-mobile.png"><img src="docs/assets/screenshots/install-card-mobile.png" width="210" alt="One Pace Debrid install card on mobile" /></a><br /><strong>Install Card</strong><br /><sub>Easy tap controls and copy link</sub></td>
-  </tr>
-</table>
+<br />
 
-<sub>Click any image to view it at full size.</sub>
+<p align="center">
+  <a href="docs/assets/screenshots/configure-mobile.png"><img src="docs/assets/screenshots/configure-mobile.png" alt="One Pace Debrid configure page on mobile" width="320" /></a>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="docs/assets/screenshots/install-card-mobile.png"><img src="docs/assets/screenshots/install-card-mobile.png" alt="One Pace Debrid install card on mobile" width="320" /></a>
+</p>
+<p align="center"><sub>Mobile configure &amp; install card</sub></p>
 
 ---
 
