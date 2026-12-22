@@ -470,6 +470,27 @@ func TestXSSEscapingOnErrorBanner(t *testing.T) {
 	_ = badge
 }
 
+func TestVersionBadgeFormatting(t *testing.T) {
+	h, _ := newTestHandler(t, nil, "", &fakeDebrid{}, nil)
+	h.Service.Version = "v0.3.1"
+	r := newTestRouter(t, h)
+
+	req := httptest.NewRequest(http.MethodGet, "/configure", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "v0.3.1") {
+		t.Fatalf("expected v0.3.1 badge in body")
+	}
+	if strings.Contains(body, "vv0.3.1") {
+		t.Fatalf("unexpected double-v badge vv0.3.1 in body")
+	}
+}
+
 func extractToken(t *testing.T, body string) string {
 	t.Helper()
 	const marker = "/c/"

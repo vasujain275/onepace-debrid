@@ -1,6 +1,6 @@
 # Data Pipeline & Scraper
 
-This document covers the **implemented** Phase 2 data pipeline (Slices 2.1–2.3 plus live-upstream scraper fixes): Google Sheets ingest, Nyaa lookup/cache, pure-Go `.torrent` bencode parser/fetcher, One Pace RSS enrichment, subtitle conversion, Kai gap-filling, end-to-end scrape runner, and CLI wiring.
+This document covers the **implemented** data pipeline (`v0.3.1`): Google Sheets ingest, Nyaa lookup/cache, pure-Go `.torrent` bencode parser/fetcher, One Pace RSS enrichment, `onepace.net/en/watch` Pixeldrain resolution, TVMaze anime thumbnails, subtitle conversion (`20 MiB` cap), Kai gap-filling, Cloudflare Pages static publishing, and CLI wiring.
 
 ## Implementation Status
 
@@ -13,10 +13,14 @@ This document covers the **implemented** Phase 2 data pipeline (Slices 2.1–2.3
   - [`internal/scraper/rss.go`](../internal/scraper/rss.go) — Stdlib `encoding/xml` One Pace RSS enrichment parser, index, and gracefully degrading HTTP client (`EpisodeCutKey`, `RSSIndex`, `NewRSSIndex`, `LookupByEpisode`, `LookupExtendedCut`, `ParseRSS`, `RSSClient`, `NewRSSClient`, `Fetch`).
   - [`internal/scraper/testdata/rss_sample.xml`](../internal/scraper/testdata/rss_sample.xml) and [`internal/scraper/rss_test.go`](../internal/scraper/rss_test.go) — Fixture and unit tests covering regular/extended cuts, legacy items without `<dl>`, batch packs, malformed HTML/changelogs, and failure fallbacks.
 - **Implemented (Slice 2.3):**
-  - [`internal/scraper/subtitles.go`](../internal/scraper/subtitles.go) — `ffmpeg` ASS-to-SRT converter, `{...}` tag stripper, language deduplication, relative `static/` paths, and stale `.srt` cleanup (`LangCodes`, `FFmpegRunner`, `SubtitleConverter`, `StripASSTags`, `CleanStaleSubtitles`).
+  - [`internal/scraper/subtitles.go`](../internal/scraper/subtitles.go) — `ffmpeg` ASS-to-SRT converter, `{...}` tag stripper, `20 MiB` post-strip cap, language deduplication, relative `static/` paths, and stale `.srt` cleanup (`LangCodes`, `FFmpegRunner`, `SubtitleConverter`, `StripASSTags`, `CleanStaleSubtitles`).
   - [`internal/scraper/kai.go`](../internal/scraper/kai.go) — Legacy-parity anime episode range parser and config loaders (`KaiEpisode`, `KaiDataset`, `LoadKaiDataset`, `LoadArcPrefixes`, `GetCoveredAnimeEpisodes`).
   - [`internal/scraper/runner.go`](../internal/scraper/runner.go) — End-to-end orchestrator (`Run`, `ScrapeOptions`, `ScrapeSummary`, `parseArcOrder`, extended-cut pairing, Kai gap-fill, atomic JSON output writes, stale subtitle pruning).
   - [`cmd/onepace/main.go`](../cmd/onepace/main.go) — `onepace scrape` subcommand wired to environment variables and `SIGINT`/`SIGTERM`. (`serve` is also implemented; see [`OPERATIONS.md`](./OPERATIONS.md).)
+- **Implemented (`v0.3.1` enrichment & hosting):**
+  - [`internal/scraper/watch.go`](../internal/scraper/watch.go) & [`watch_test.go`](../internal/scraper/watch_test.go) — `onepace.net/en/watch` Next.js RSC parser and rate-limited Pixeldrain redirect resolver with atomic `cache/pixeldrain.json`.
+  - [`internal/scraper/thumbnails.go`](../internal/scraper/thumbnails.go) & [`thumbnails_test.go`](../internal/scraper/thumbnails_test.go) — TVMaze One Piece anime (`id=1505`) episode thumbnail fetcher.
+  - `cf-pages/assets/one-pace-logo.svg` — Static series logo deployed via Cloudflare Pages at `https://onepace-data.vasujain.me/assets/one-pace-logo.svg` (`Access-Control-Allow-Origin: *`).
 
 ---
 
@@ -31,6 +35,23 @@ Source: [`internal/scraper/types.go`](../internal/scraper/types.go)
 | `DefaultSheetsBaseURL` | `https://sheets.googleapis.com/v4/spreadsheets` |
 | `DefaultNyaaBaseURL` | `https://nyaa.si` |
 | `DefaultRSSURL` | `https://onepace.net/en/releases/rss.xml` |
+| `DefaultWatchBaseURL` | `https://onepace.net` |
+| `DefaultWatchURL` | `https://onepace.net/en/watch` |
+| `DefaultTVMazeEpisodesURL` | `https://api.tvmaze.com/shows/1505/episodes` |
+
+---
+
+## Live Data Sources
+
+The 6-hour scrape workflow (`.github/workflows/scrape.yml`) combines **5 live upstream sources** plus one static brand asset hosted on Cloudflare Pages:
+
+1. **Google Sheets** (`sheets.go`) — Canonical arc/episode ordering, titles, overviews, release dates, and CRC32 values.
+2. **`onepace.net/en/releases/rss.xml`** (`rss.go`) — Torrent URLs/hashes, trackers, audio tracks, subtitle tracks, dubtitles, covered manga chapters, Extended Cuts, `outdated` filtering, and arc-batch packs.
+3. **`onepace.net/en/watch`** (`watch.go`) — Extracts Next.js RSC `self.__next_f.push([1,"..."])` payloads (JSON-unescaped), reads nested `downloads[].pixeldrainHref`, and resolves `/go/<slug>?crc32=<HEX>` redirects to `pixeldrain.{net,com}/u/<id>` with a polite `500ms` delay, `429` retry (up to 2 attempts, `Retry-After` capped at `10s` with integer overflow guard), and incremental `cache/pixeldrain.json` filling ~20 IDs/run across 6h CI runs because `onepace.net` soft-redirects after ~20 DC lookups. We **do not** hotlink `onepace.net/_next/static/media/` stills because they return `403` (`vary: referer`).
+4. **TVMaze anime `id=1505`** (`thumbnails.go`) — Single HTTP call to `https://api.tvmaze.com/shows/1505/episodes` returns 1,180/1,181 stills, covering **473** One Pace + **2** Crunchyroll Kai = **475/475** episodes. (Avoid `singlesearch?q=one piece`, which resolves to the live-action show `id=46065`.)
+5. **`one-pace/one-pace-public-subtitles`** (`subtitles.go`, `.github/workflows/scrape.yml`) — Checked out at `path: scripts/subtitles` to match `SUBTITLES_DIR` (`./scripts/subtitles/main/Release/Final Subs`). Converted `.srt` outputs are capped at **`20 MiB` post-strip** (below Cloudflare Pages' `25 MiB` per-file limit), removing and skipping 21 oversized typesetting `.srt` files (e.g. `EH_4_ara.srt`).
+
+- **Static logo asset:** `cf-pages/assets/one-pace-logo.svg` is copied into `dist-pages/assets/` and served from `https://onepace-data.vasujain.me/assets/one-pace-logo.svg` with `Access-Control-Allow-Origin: *` (referenced by `meta/series/onepace.json`).
 
 ---
 
@@ -44,6 +65,8 @@ Source: [`internal/scraper/runner.go`](../internal/scraper/runner.go)
 2. **Upstream fetch:**
    - `SheetsClient.FetchEpisodes` retrieves canonical arc/episode rows and descriptions (fatal on failure).
    - If `RSS_ENABLED=true`, `RSSClient.Fetch` retrieves `RSS_URL`. Any network/HTTP/size/XML error logs a warning and returns an empty `*RSSIndex` so the scrape continues unaffected.
+   - If `WATCH_ENABLED=true`, `WatchClient.FetchIndex` fetches `WATCH_URL` and lazily resolves Pixeldrain redirect IDs into `cache/pixeldrain.json` (warnings only on failure).
+   - `TVMazeClient.FetchThumbnails` fetches anime `id=1505` stills in one request (warnings only; returns empty map on failure).
 3. **Per-episode assembly (regular variant):**
    - Resolves arc aliases via `canonicalArcName` (`"alabasta"` → `"arabasta"`), validates the canonical arc exists in `config/arcs.json`, and checks `<prefix>_<num>` uniqueness.
    - Resolves the torrent & RSS metadata in 4 steps:
@@ -106,12 +129,28 @@ Source: [`internal/scraper/runner.go`](../internal/scraper/runner.go)
 - Batch items (ranges like `01-24`, arc-batch packs such as `Wano Act 1` ending in ` act`, or non-outdated entries without CRC32/non-`.mkv`) are marked `IsBatch = true`, excluded from `ByEpisodeCut`, and exposed via `BatchItems()`.
 - `RSSClient` (`15s` timeout, `8 MiB` cap) logs `slog.Warn` and returns an empty `*RSSIndex` on any fetch/parse failure.
 
+### Watch Page & Pixeldrain Resolver ([`watch.go`](../internal/scraper/watch.go))
+
+- Fetches `https://onepace.net/en/watch` (`16 MiB` cap) and unescapes Next.js RSC `self.__next_f.push([1,"..."])` string chunks; falls back to raw HTML if none are present.
+- Parses part objects including nested `downloads[].pixeldrainHref` and normalizes `\u0026`, `\/`, and HTML entities.
+- Resolves `/go/<slug>?crc32=<HEX>` with `http.ErrUseLastResponse` (no body download) matching `^https?://(?:www\.)?pixeldrain\.(?:net|com)/u/([A-Za-z0-9]+)`.
+- Enforces `defaultWatchDelay = 500ms`, retries HTTP `429` up to `2` times honoring `Retry-After` seconds or HTTP dates (capped at `10s`, guarding against integer overflow via `secs > int(maxRetryAfter/time.Second)`).
+- Persists resolved IDs atomically in `<CacheDir>/pixeldrain.json` (failures never cached). CI restores `cache/` across 6-hour runs so the map fills incrementally (~20/run) around `onepace.net`'s soft redirect after ~20 DC lookups.
+- **No still hotlinking:** `onepace.net/_next/static/media/` stills return `403` (`vary: referer`), so episode thumbnails come from TVMaze instead.
+
+### TVMaze Thumbnails ([`thumbnails.go`](../internal/scraper/thumbnails.go))
+
+- Single request (`15s` timeout, `16 MiB` cap) to `https://api.tvmaze.com/shows/1505/episodes` (explicit anime show `id=1505`, not the live-action `id=46065`).
+- Maps 1-based anime episode numbers to `image.original` (falling back to `image.medium`).
+- Gracefully degrades to an empty map with a warning on any fetch/status/JSON error.
+
 ### Subtitles Converter ([`subtitles.go`](../internal/scraper/subtitles.go))
 
+- CI checks out `one-pace/one-pace-public-subtitles` with `path: scripts/subtitles` so `SUBTITLES_DIR` (`./scripts/subtitles/main/Release/Final Subs`) resolves cleanly.
 - Maps all 12 legacy language names verbatim via `LangCodes`: `Alternate`/`English`/`Extended` → `eng`, `Arabic` → `ara`, `Deutsch` → `ger`, `French` → `fre`, `Italian` → `ita`, `Japanese` → `jpn`, `Polish` → `pol`, `Portugues` → `por`, `Spanish` → `spa`, `Turkish` → `tur`.
 - Directory entries are sorted deterministically (`sort.Strings`) and filtered to `.ass` files containing ` <arcTitle> <ep:02d> `.
 - Language name defaults to `"English"` unless matched by `\] ([^\[\]]+?)(?: Extended)?\.ass$`. Duplicate ISO-639-2 codes per episode are skipped (first in sorted order wins).
-- Invokes pluggable `FFmpegRunner` (defaults to `ffmpeg -y -i <inputASS> <outputSRT>`), strips `{...}` ASS override blocks via `StripASSTags`, and emits relative `static/<id>_<lang>.srt` paths (no hardcoded domain).
+- Invokes pluggable `FFmpegRunner` (defaults to `ffmpeg -y -i <inputASS> <outputSRT>`), strips `{...}` ASS override blocks via `StripASSTags`, enforces `maxSubtitleBytes = 20 * 1024 * 1024` (`20 MiB` post-strip cap for Cloudflare Pages' `25 MiB` per-file limit — deletes oversized `.srt` files like `EH_4_ara.srt`, logs a warning, and omits them; skips 21 oversized typesetting `.srt`s in live runs), and emits relative `static/<id>_<lang>.srt` paths (no hardcoded domain).
 - Missing or empty `SubtitlesDir` returns `nil, nil` gracefully.
 - `CleanStaleSubtitles` deletes any `*.srt` in `StaticDir` whose `static/<name>` path is absent from `keepPaths` (ignores missing `StaticDir`).
 - **Known non-blocking caveat:** `ffmpeg` writes directly to `outputPath` before `StripASSTags` reads it back and overwrites it via `writeFileAtomic`. If `ffmpeg` fails mid-write, a partial `.srt` can sit at `outputPath` until the next run or stale cleanup (it is excluded from `keepPaths`).
@@ -134,6 +173,8 @@ Source: [`cmd/onepace/main.go`](../cmd/onepace/main.go)
   - `SUBTITLES_DIR` (default `"./scripts/subtitles/main/Release/Final Subs"`)
   - `RSS_URL` (default `scraper.DefaultRSSURL`)
   - `RSS_ENABLED` (default `true`)
+  - `WATCH_URL` (default `scraper.DefaultWatchURL`)
+  - `WATCH_ENABLED` (default `true`)
   - `LOG_LEVEL` (default `"info"`)
   - `LOG_FORMAT` (default `"json"`)
 - `onepace serve` is also implemented; see [`OPERATIONS.md`](./OPERATIONS.md).
@@ -149,6 +190,9 @@ Source: [`cmd/onepace/main.go`](../cmd/onepace/main.go)
 | Duplicate episode ID (`<prefix>_<num>`) | Fatal error |
 | Google Sheets / Nyaa / regular torrent fetch failure | Fatal error (no partial JSON written) |
 | RSS fetch, HTTP error, timeout, or invalid XML | Non-fatal warning; falls back to empty `*RSSIndex` |
+| Watch page / Pixeldrain redirect failure or `429` | Non-fatal warning (capped at 10 warns); uncached failures skipped |
+| TVMaze fetch/status/JSON failure | Non-fatal warning; continues without thumbnails |
+| Converted `.srt` exceeds `20 MiB` post-strip | Non-fatal warning; oversized file removed and omitted |
 | Regular episode CRC32 missing in torrent | Non-fatal warning; episode skipped |
 | Subtitle dir missing or empty | Silent no-op (`nil, nil`) |
 | Subtitle `ffmpeg` conversion error | Non-fatal warning; episode kept without subtitles |
@@ -160,7 +204,11 @@ Source: [`cmd/onepace/main.go`](../cmd/onepace/main.go)
 
 ## Live Parity Status
 
-- **Live Parity v3 verified** (isolated scratch run against live Google Sheets + RSS, `SUBTITLES_DIR=/nonexistent`, 0 secret leaks):
+- **`v0.3.1` TVMaze & subtitles verified:**
+  - TVMaze anime `id=1505` returns 1,180/1,181 stills in one call, attaching **475/475** thumbnails (**473** One Pace + **2** Crunchyroll Kai).
+  - `one-pace/one-pace-public-subtitles` checkout fixed (`path: scripts/subtitles`); `20 MiB` post-strip cap skips 21 oversized typesetting `.srt`s (e.g. `EH_4_ara.srt`) to stay under Cloudflare Pages' `25 MiB` per-file limit.
+  - Pixeldrain IDs accumulate incrementally in `cache/pixeldrain.json` (~20/run across 6h CI runs).
+- **Live Parity v3 verified** (earlier isolated scratch run against live Google Sheets + RSS, `SUBTITLES_DIR=/nonexistent`, 0 secret leaks):
   - **474** total episodes (**472** One Pace + **2** Kai: `PEN_7`, `SK_26`).
   - **472/472** One Pace episodes RSS-enriched.
   - **12** Extended Cut variants (`AR_5`, `AR_10`, `EH_8`, `EH_13`, `EH_14`, `EH_19`, `EH_21`, `RM_2`, `WA_2`, `WA_49`, `WA_55`, `WA_62`).

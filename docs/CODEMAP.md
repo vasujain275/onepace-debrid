@@ -1,6 +1,6 @@
 # Code Map — `onepace-debrid`
 
-> **Status:** Covers implemented packages, Cloudflare Pages static feed config, Docker, and GitHub Actions workflows (`v0.2.0`).
+> **Status:** Covers implemented packages, Cloudflare Pages static feed & logo assets, Docker, and GitHub Actions workflows (`v0.3.1`).
 
 ## Repository Root
 
@@ -9,8 +9,8 @@
 | `go.mod`, `go.sum` | Module `github.com/vasujain275/onepace-debrid` (Go `1.26.0`; `godotenv` `v1.5.1`, `github.com/a-h/templ` `v0.3.1118`, and `github.com/go-chi/chi/v5` `v5.5.0` direct). |
 | `Taskfile.yaml`, `.air.toml`, `.env.example`, `.gitignore` | Local task runner, live-reload config, env template, and ignore rules (`bin/`, `cache/`, `.env`, `scripts/subtitles/`). |
 | `Dockerfile`, `.dockerignore`, `docker-compose.yaml` | Multi-stage static image (`golang:1.26-alpine` → `alpine:3.21`, UID `10001`, `/healthz`, `17MB`), build exclusions, and Compose service definition. |
-| `VERSION` | Single-line release version (currently `v0.2.0`); changes on `main` trigger GHCR release automation. |
-| `wrangler.toml`, `cf-pages/` | Cloudflare Pages project config (`onepace-data`, output `./dist-pages`) and static publishing assets (`_headers`, `index.html`). |
+| `VERSION` | Single-line release version (`v0.3.1`); changes on `main` trigger GHCR release automation. |
+| `wrangler.toml`, `cf-pages/`, `cf-pages/assets/` | Cloudflare Pages project config (`onepace-data`, output `./dist-pages`), static headers/index (`_headers`, `index.html`), and `cf-pages/assets/one-pace-logo.svg` (`CORS *`). |
 | `.github/workflows/ci.yml`, `.github/workflows/scrape.yml`, `.github/workflows/release-version.yml` | CI verification (`contents: read`: `templ` drift, `gofmt`, `vet`, `-race`, build, Docker), 6-hour catalog scrape & Cloudflare Pages Direct Upload (`contents: read, deployments: write`, FFmpeg, optional `stdin` Bearer reload webhook), and versioned multi-arch GHCR release (`linux/amd64,linux/arm64`, annotated tag, GitHub Release, stable `:latest` promotion). |
 | `config/arcs.json` | Seeded ordered arc-title → episode-ID-prefix map (37 arcs; JSON key order defines `season` numbers). |
 | `config/kai.json` | Seeded One Piece Kai batch dataset (83 entries; placeholder `"Natural Born King"` at index `66` preserves `fileIdx`). |
@@ -76,7 +76,9 @@
 | [`internal/scraper/nyaa.go`](../internal/scraper/nyaa.go) | Rate-limited Nyaa resolver (`NyaaClient`) and atomic bidirectional `cache/nyaa.json` persistence (`writeFileAtomic`). |
 | [`internal/scraper/torrent.go`](../internal/scraper/torrent.go) | Pure-Go bencode decoder (`ParseTorrent`), SHA-1 `infoHash`, tracker extraction, `MatchCRC32`, and atomic `TorrentFetcher`. |
 | [`internal/scraper/rss.go`](../internal/scraper/rss.go) | One Pace RSS XML parser/indexer (`ParseRSS`, `RSSIndex`, `EpisodeCutKey`, `LookupByEpisode`, `LookupExtendedCut`, `BatchItems`, `outdated` filtering, first-key preservation, short ` Extended` suffix, arc-batch detection) and gracefully degrading `RSSClient`. |
-| [`internal/scraper/subtitles.go`](../internal/scraper/subtitles.go) | `ffmpeg` ASS→SRT converter (`SubtitleConverter`, `FFmpegRunner`, 12 `LangCodes`), `StripASSTags`, relative `static/` paths, and `CleanStaleSubtitles`. |
+| [`internal/scraper/subtitles.go`](../internal/scraper/subtitles.go) | `ffmpeg` ASS→SRT converter (`SubtitleConverter`, `FFmpegRunner`, 12 `LangCodes`), `StripASSTags`, `20 MiB` post-strip cap (`maxSubtitleBytes`), relative `static/` paths, and `CleanStaleSubtitles`. |
+| [`internal/scraper/watch.go`](../internal/scraper/watch.go), [`watch_test.go`](../internal/scraper/watch_test.go) | `onepace.net/en/watch` Next.js RSC parser (`ParseWatchHTML`) and rate-limited Pixeldrain redirect resolver (`WatchClient`, `500ms` delay, `429` retry w/ overflow-safe `Retry-After`, atomic `cache/pixeldrain.json`) + unit tests. |
+| [`internal/scraper/thumbnails.go`](../internal/scraper/thumbnails.go), [`thumbnails_test.go`](../internal/scraper/thumbnails_test.go) | TVMaze anime `id=1505` episode thumbnail client (`TVMazeClient`, `ThumbnailSource`, `DefaultTVMazeEpisodesURL`) + unit tests. |
 | [`internal/scraper/kai.go`](../internal/scraper/kai.go) | `KaiEpisode`, `KaiDataset`, `LoadKaiDataset`, `LoadArcPrefixes`, and legacy-parity `GetCoveredAnimeEpisodes` (with `\u00a0`/`\u202f` NBSP normalization). |
 | [`internal/scraper/runner.go`](../internal/scraper/runner.go) | End-to-end orchestrator (`Run`, `ScrapeOptions`, `ScrapeSummary`, `parseArcOrder`, `canonicalArcName`, lazy `batchIndex`, 4-step torrent resolution, extended cuts w/ alias fallback, Kai gap-fill, atomic `data/index.json`, `meta/series/onepace.json`, and SHA-256 `version.json` writes). |
 | `internal/scraper/*_test.go` + `testdata/rss_sample.xml` | Unit tests for Sheets, Nyaa, torrent bencode, RSS, subtitles, Kai, and runner orchestration. |
@@ -112,8 +114,8 @@
 | File | Responsibility & Key Symbols |
 |---|---|
 | [`internal/addon/types.go`](../internal/addon/types.go) | `ManifestID` (`dev.vasujain.onepace-debrid`), `Manifest`, `ManifestResource`, `ManifestCatalog`, `ManifestExtra`, `ManifestBehaviorHints`, `StreamResponse`, `StreamObject`, `StreamSubtitle`, `StreamBehaviorHints`. |
-| [`internal/addon/service.go`](../internal/addon/service.go) | `Service` (`Manifest`, `Catalog`, `Meta`, `Streams`, `ResolvePlay`), `ErrKeyRequired`, `ErrNotFound`, `readyStates` check, `debrid.MatchFile`, `buildMagnet`, `rewriteSubtitles`, `containsSecret`/`scrubSecret`. |
-| [`internal/addon/handler.go`](../internal/addon/handler.go) | `Handler` (`Mount`, `BaseURL`): `/healthz`, `/manifest.json`, `/c/{token}/{manifest.json,catalog/...,meta/...,stream/...,play/{episodeID}}`, conditional unprefixed keyless routes (`403` when `ADDON_PASSWORD` set), `/static/*` (`max-age=86400`, traversal/dir-listing guards), `/assets/caching.mp4` (`video/mp4`, Range), `POST /admin/reload` (`404` unset, constant-time Bearer `401`/`200`). |
+| [`internal/addon/service.go`](../internal/addon/service.go) | `Service` (`Manifest` w/ per-resource `idPrefixes`: `meta: ["onepace"]`, `stream:` 37 arc prefixes from `config/arcs.json`, `Catalog`, `Meta`, `Streams` ordered `TorBox → Pixeldrain [PD] → P2P`, `ResolvePlay`), `ErrKeyRequired`, `ErrNotFound`, `readyStates` check, `debrid.MatchFile`, `buildMagnet`, `rewriteSubtitles`, `containsSecret`/`scrubSecret`. |
+| [`internal/addon/handler.go`](../internal/addon/handler.go) | `Handler` (`Mount`, `BaseURL`): `/healthz`, `/manifest.json`, `/c/{token}/{manifest.json,catalog/...,meta/...,stream/...,play/{episodeID}}` (empty-body `302` redirect on `/play`), conditional unprefixed keyless routes (`403` when `ADDON_PASSWORD` set), `/static/*` (`max-age=86400`, traversal/dir-listing guards), `/assets/caching.mp4` (`video/mp4`, Range), `POST /admin/reload` (`404` unset, constant-time Bearer `401`/`200`). |
 | [`internal/addon/addon_test.go`](../internal/addon/addon_test.go) | Integration tests with `httptest` + fake `debrid.Provider` covering manifest, catalog search, meta, streams, lazy `/play`, auth/HMAC, rate limits, static/asset serving, reload auth, and log redaction. |
 
 ### `internal/configure`
@@ -137,4 +139,6 @@
 | [`docs/SECURITY.md`](./SECURITY.md) | Config token wire format, `CONFIG_SECRET`, `ADDON_PASSWORD`, TorBox/cache isolation, addon & configure HTTP controls. |
 | [`docs/DATA-PIPELINE.md`](./DATA-PIPELINE.md) | End-to-end scraper pipeline, live-upstream fixes, invariants, failure modes, and Live Parity v3 results. |
 | [`docs/OPERATIONS.md`](./OPERATIONS.md) | Runtime env vars (`serve` & `scrape`), startup warnings, `SIGHUP` and `POST /admin/reload`, `task templ`, health check, Docker/Compose, Cloudflare Pages feed, GitHub Actions, and reverse-proxy HTTPS checklist. |
+| [`docs/SELF-HOSTING.md`](./SELF-HOSTING.md) | Docker/GHCR self-hosting, Docker Compose, catalog mounts, and `VERSION`-based releases. |
+| [`docs/assets/`](./assets/) | README/doc visual assets (`logos/` and `screenshots/`). |
 | [`docs/CODEMAP.md`](./CODEMAP.md) | This file. |

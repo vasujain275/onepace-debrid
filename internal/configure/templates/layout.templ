@@ -1,5 +1,15 @@
 package templates
 
+import "strings"
+
+func formatVersion(v string) string {
+	v = strings.TrimLeft(strings.TrimSpace(v), "vV")
+	if v == "" {
+		return "vdev"
+	}
+	return "v" + v
+}
+
 templ Layout(title string, version string, encrypted bool) {
 	<!DOCTYPE html>
 	<html lang="en">
@@ -155,9 +165,7 @@ templ Layout(title string, version string, encrypted bool) {
 						</span>
 					</div>
 					<div class="status-strip" role="group" aria-label="Addon status">
-						if version != "" {
-							<span class="pill pill-version">v{ version }</span>
-						}
+						<span class="pill pill-version">{ formatVersion(version) }</span>
 						if encrypted {
 							<span class="pill pill-secure">
 								<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
