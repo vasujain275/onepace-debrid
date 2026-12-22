@@ -34,6 +34,7 @@ type StreamVariant struct {
 	Dubtitles      []string      `json:"dubtitles,omitempty"`
 	Trackers       []string      `json:"trackers,omitempty"`
 	Subtitles      []SubtitleRef `json:"subtitles,omitempty"`
+	PixeldrainID   string        `json:"pixeldrainId,omitempty"`
 }
 
 // SubtitleRef references a generated subtitle file by path relative to DATA_DIR.
@@ -79,10 +80,11 @@ type Meta struct {
 
 // Video represents a single episode entry in Stremio Meta.Videos.
 type Video struct {
-	Season   int    `json:"season"`
-	Episode  int    `json:"episode"`
-	ID       string `json:"id"`
-	Title    string `json:"title"`
-	Overview string `json:"overview,omitempty"`
-	Released string `json:"released,omitempty"`
+	Season    int    `json:"season"`
+	Episode   int    `json:"episode"`
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Overview  string `json:"overview,omitempty"`
+	Released  string `json:"released,omitempty"`
+	Thumbnail string `json:"thumbnail,omitempty"`
 }

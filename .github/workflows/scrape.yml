@@ -16,6 +16,7 @@ permissions:
 jobs:
   scrape:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -26,7 +27,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: one-pace/one-pace-public-subtitles
-          path: scripts/subtitles/main
+          path: scripts/subtitles
           persist-credentials: false
 
       - uses: actions/setup-go@v5
@@ -69,6 +70,9 @@ jobs:
           cp -r data meta catalog dist-pages/
           if [ -d static ]; then
             cp -r static dist-pages/
+          fi
+          if [ -d cf-pages/assets ]; then
+            cp -r cf-pages/assets dist-pages/assets
           fi
           cp version.json cf-pages/_headers cf-pages/index.html dist-pages/
 

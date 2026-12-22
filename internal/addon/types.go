@@ -10,7 +10,7 @@ type Manifest struct {
 	Name          string                `json:"name"`
 	Description   string                `json:"description"`
 	Types         []string              `json:"types"`
-	IDPrefixes    []string              `json:"idPrefixes"`
+	IDPrefixes    []string              `json:"idPrefixes,omitempty"`
 	Resources     []any                 `json:"resources"`
 	Catalogs      []ManifestCatalog     `json:"catalogs"`
 	BehaviorHints ManifestBehaviorHints `json:"behaviorHints"`
@@ -18,8 +18,9 @@ type Manifest struct {
 
 // ManifestResource describes a typed Stremio resource entry.
 type ManifestResource struct {
-	Name  string   `json:"name"`
-	Types []string `json:"types"`
+	Name       string   `json:"name"`
+	Types      []string `json:"types"`
+	IDPrefixes []string `json:"idPrefixes,omitempty"`
 }
 
 // ManifestCatalog declares a Stremio catalog feed.

@@ -213,7 +213,8 @@ func (h *Handler) handlePlay(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	http.Redirect(w, r, dlURL, http.StatusFound)
+	w.Header().Set("Location", dlURL)
+	w.WriteHeader(http.StatusFound)
 }
 
 func (h *Handler) handleStatic(w http.ResponseWriter, r *http.Request) {

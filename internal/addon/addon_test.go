@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -317,6 +318,61 @@ func TestManifest(t *testing.T) {
 		if !m.BehaviorHints.Configurable || m.BehaviorHints.ConfigurationRequired {
 			t.Fatalf("unexpected behaviorHints: %+v", m.BehaviorHints)
 		}
+
+		var raw map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &raw); err != nil {
+			t.Fatalf("decode raw manifest: %v", err)
+		}
+		if _, exists := raw["idPrefixes"]; exists {
+			t.Fatalf("top-level idPrefixes must be omitted, got %v", raw["idPrefixes"])
+		}
+
+		arcsBytes, err := os.ReadFile(filepath.Join("..", "..", "config", "arcs.json"))
+		if err != nil {
+			t.Fatalf("read arcs.json: %v", err)
+		}
+		var arcs map[string]string
+		if err := json.Unmarshal(arcsBytes, &arcs); err != nil {
+			t.Fatalf("decode arcs.json: %v", err)
+		}
+		wantStreamPrefixes := make([]string, 0, len(arcs))
+		for _, code := range arcs {
+			wantStreamPrefixes = append(wantStreamPrefixes, code+"_")
+		}
+		slices.Sort(wantStreamPrefixes)
+		if len(wantStreamPrefixes) != 37 {
+			t.Fatalf("expected 37 arc prefixes in arcs.json, got %d", len(wantStreamPrefixes))
+		}
+
+		resBytes, err := json.Marshal(m.Resources)
+		if err != nil {
+			t.Fatalf("marshal resources: %v", err)
+		}
+		var resources []json.RawMessage
+		if err := json.Unmarshal(resBytes, &resources); err != nil {
+			t.Fatalf("unmarshal resources: %v", err)
+		}
+		var gotMeta, gotStream addon.ManifestResource
+		for _, rm := range resources {
+			var res addon.ManifestResource
+			if err := json.Unmarshal(rm, &res); err != nil {
+				continue
+			}
+			switch res.Name {
+			case "meta":
+				gotMeta = res
+			case "stream":
+				gotStream = res
+			}
+		}
+		if !slices.Equal(gotMeta.Types, []string{"series"}) || !slices.Equal(gotMeta.IDPrefixes, []string{"onepace"}) {
+			t.Fatalf("meta resource = %+v, want types=[series] idPrefixes=[onepace]", gotMeta)
+		}
+		gotStreamSorted := slices.Clone(gotStream.IDPrefixes)
+		slices.Sort(gotStreamSorted)
+		if !slices.Equal(gotStream.Types, []string{"series"}) || !slices.Equal(gotStreamSorted, wantStreamPrefixes) {
+			t.Fatalf("stream resource mismatch: types=%v len(idPrefixes)=%d want=%d", gotStream.Types, len(gotStream.IDPrefixes), len(wantStreamPrefixes))
+		}
 	})
 
 	t.Run("with password bare vs signed token", func(t *testing.T) {
@@ -575,6 +631,9 @@ func TestPlayFlows(t *testing.T) {
 		if loc := rr.Header().Get("Location"); loc != e.debrid.dlURL || strings.Contains(loc, apiKey) {
 			t.Fatalf("bad Location: %q", loc)
 		}
+		if rr.Body.String() != "" {
+			t.Fatalf("expected empty 302 body, got %q", rr.Body.String())
+		}
 		if rr.Header().Get("Cache-Control") != "no-store" || rr.Header().Get("Referrer-Policy") != "no-referrer" {
 			t.Fatalf("missing security headers: cc=%q rp=%q", rr.Header().Get("Cache-Control"), rr.Header().Get("Referrer-Policy"))
 		}
@@ -610,6 +669,9 @@ func TestPlayFlows(t *testing.T) {
 		}
 		if loc := rr.Header().Get("Location"); loc != e.debrid.dlURL {
 			t.Fatalf("Location = %q, want %q", loc, e.debrid.dlURL)
+		}
+		if rr.Body.String() != "" {
+			t.Fatalf("expected empty 302 body, got %q", rr.Body.String())
 		}
 		if rr.Header().Get("Cache-Control") != "no-store" || rr.Header().Get("Referrer-Policy") != "no-referrer" {
 			t.Fatalf("missing security headers: cc=%q rp=%q", rr.Header().Get("Cache-Control"), rr.Header().Get("Referrer-Policy"))
@@ -802,5 +864,127 @@ func TestSubtitleBaseURLAndReloadFunc(t *testing.T) {
 	})
 	if rr.Code != http.StatusInternalServerError {
 		t.Fatalf("admin reload error status = %d, want 500", rr.Code)
+	}
+}
+
+func TestPixeldrainStreams(t *testing.T) {
+	const apiKey = "tb_pd_test_key_999"
+	e := newTestEnv(t, "", "https://addon.example", "", false, 60)
+
+	// Add episode with one valid PixeldrainID and one malformed PixeldrainID.
+	idxPath := filepath.Join(e.dataDir, "data", "index.json")
+	idx := catalog.Index{
+		SchemaVersion: 1,
+		GeneratedAt:   "2026-01-01T00:00:00Z",
+		Episodes: map[string]catalog.EpisodeEntry{
+			"RO_1": {
+				ID:            "RO_1",
+				Season:        1,
+				Episode:       1,
+				Arc:           "Romance Dawn",
+				Title:         "Romance Dawn 01",
+				MangaChapters: "1-2",
+				Variants: []catalog.StreamVariant{
+					{
+						Variant:      "regular",
+						Source:       "onepace",
+						InfoHash:     "1111111111111111111111111111111111111111",
+						FileIdx:      intPtr(0),
+						FileName:     "RO_01.mkv",
+						FileSize:     500 * 1024 * 1024,
+						Resolution:   "1080p",
+						AudioTracks:  []string{"ja", "en"},
+						PixeldrainID: "AbC123xy",
+						Subtitles: []catalog.SubtitleRef{
+							{ID: "en-1", Lang: "eng", Path: "static/subs/ep1.srt"},
+						},
+					},
+					{
+						Variant:      "extended",
+						Source:       "onepace",
+						InfoHash:     "2222222222222222222222222222222222222222",
+						FileIdx:      intPtr(0),
+						FileName:     "RO_01_ext.mkv",
+						Resolution:   "1080p",
+						PixeldrainID: "../bad?token=x",
+					},
+				},
+			},
+		},
+	}
+	b, err := json.Marshal(idx)
+	if err != nil {
+		t.Fatalf("marshal index: %v", err)
+	}
+	if err := os.WriteFile(idxPath, b, 0o644); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+	if err := e.store.Load(e.dataDir); err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
+
+	e.debrid.cachedMap = map[string]debrid.CachedResult{
+		"1111111111111111111111111111111111111111": {InfoHash: "1111111111111111111111111111111111111111", Cached: true},
+		"2222222222222222222222222222222222222222": {InfoHash: "2222222222222222222222222222222222222222", Cached: false},
+	}
+	tok, err := e.codec.Encode(security.UserConfig{
+		Version: 1, TorBoxKey: apiKey, AllowUncached: false, P2PFallback: true, Seed: security.SeedAuto,
+	})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	rr := doReq(e.router, http.MethodGet, "/c/"+tok+"/stream/series/RO_1.json", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rr.Code)
+	}
+	var resp addon.StreamResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	// Expected order: [TB+] regular, [PD] regular, [P2P] regular, [P2P] extended.
+	// Malformed extended PixeldrainID must be skipped.
+	if len(resp.Streams) != 4 {
+		t.Fatalf("len(streams) = %d, want 4: %+v", len(resp.Streams), resp.Streams)
+	}
+	if !strings.HasPrefix(resp.Streams[0].Name, "[TB+]") {
+		t.Fatalf("stream[0] = %q, want [TB+]", resp.Streams[0].Name)
+	}
+	pd := resp.Streams[1]
+	if pd.Name != "[PD] One Pace 1080p" {
+		t.Fatalf("pd.Name = %q, want %q", pd.Name, "[PD] One Pace 1080p")
+	}
+	if pd.URL != "https://pixeldrain.net/api/file/AbC123xy" {
+		t.Fatalf("pd.URL = %q, want https://pixeldrain.net/api/file/AbC123xy", pd.URL)
+	}
+	if !strings.Contains(pd.Title, "Dual Audio") || !strings.Contains(pd.Title, "Direct HTTPS (Pixeldrain)") {
+		t.Fatalf("pd.Title missing badges: %q", pd.Title)
+	}
+	if len(pd.Subtitles) != 1 || pd.Subtitles[0].URL != "https://addon.example/static/subs/ep1.srt" {
+		t.Fatalf("pd.Subtitles = %+v", pd.Subtitles)
+	}
+	if pd.BehaviorHints == nil || pd.BehaviorHints.BingeGroup != "onepace-debrid-pd-onepace-regular" || pd.BehaviorHints.Filename != "RO_01.mkv" {
+		t.Fatalf("pd.BehaviorHints = %+v", pd.BehaviorHints)
+	}
+	if !strings.HasPrefix(resp.Streams[2].Name, "[P2P]") || !strings.HasPrefix(resp.Streams[3].Name, "[P2P]") {
+		t.Fatalf("expected P2P streams after [PD], got %q and %q", resp.Streams[2].Name, resp.Streams[3].Name)
+	}
+
+	// Verify invalid PixeldrainID variants (empty, whitespace, traversal, query).
+	for _, bad := range []string{"", "abc 123", "abc/def", "abc?x=1", "abc-123"} {
+		idx.Episodes["RO_1"].Variants[0].PixeldrainID = bad
+		idx.Episodes["RO_1"].Variants[1].PixeldrainID = ""
+		b, _ := json.Marshal(idx)
+		_ = os.WriteFile(idxPath, b, 0o644)
+		_ = e.store.Load(e.dataDir)
+		rr = doReq(e.router, http.MethodGet, "/stream/series/RO_1.json", nil)
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode bad=%q: %v", bad, err)
+		}
+		for _, st := range resp.Streams {
+			if strings.HasPrefix(st.Name, "[PD]") {
+				t.Fatalf("bad pixeldrainId=%q should be skipped, got stream %+v", bad, st)
+			}
+		}
 	}
 }

@@ -133,6 +133,12 @@ type RSSSource interface {
 	Fetch(ctx context.Context) *RSSIndex
 }
 
+// WatchSource fetches official episode thumbnails and Pixeldrain redirect IDs.
+type WatchSource interface {
+	FetchIndex(ctx context.Context) *WatchIndex
+	ResolvePixeldrainID(ctx context.Context, entry WatchEntry) string
+}
+
 // SubtitleSource converts ASS subtitles for an episode into SRT references.
 type SubtitleSource interface {
 	ConvertEpisode(ctx context.Context, arcTitle string, episodeNum int, videoID string) ([]catalog.SubtitleRef, error)
@@ -147,6 +153,8 @@ type ScrapeOptions struct {
 	KaiPath      string
 	RSSEnabled   bool
 	RSSURL       string
+	WatchEnabled bool
+	WatchURL     string
 	APIKey       string
 	Logger       *slog.Logger
 	Now          func() time.Time
@@ -155,19 +163,22 @@ type ScrapeOptions struct {
 	Nyaa      NyaaResolver
 	Torrents  TorrentStore
 	RSS       RSSSource
+	Watch     WatchSource
 	Subtitles SubtitleSource
 }
 
 // ScrapeSummary reports counts and non-fatal warnings from a scrape run.
 type ScrapeSummary struct {
-	Episodes         int      `json:"episodes"`
-	OnePaceEpisodes  int      `json:"onePaceEpisodes"`
-	KaiEpisodes      int      `json:"kaiEpisodes"`
-	ExtendedVariants int      `json:"extendedVariants"`
-	RemovedSubtitles int      `json:"removedSubtitles"`
-	RSSEnriched      int      `json:"rssEnriched"`
-	GeneratedAt      string   `json:"generatedAt"`
-	Warnings         []string `json:"warnings,omitempty"`
+	Episodes           int      `json:"episodes"`
+	OnePaceEpisodes    int      `json:"onePaceEpisodes"`
+	KaiEpisodes        int      `json:"kaiEpisodes"`
+	ExtendedVariants   int      `json:"extendedVariants"`
+	RemovedSubtitles   int      `json:"removedSubtitles"`
+	RSSEnriched        int      `json:"rssEnriched"`
+	ThumbnailsAttached int      `json:"thumbnailsAttached"`
+	PixeldrainLinked   int      `json:"pixeldrainLinked"`
+	GeneratedAt        string   `json:"generatedAt"`
+	Warnings           []string `json:"warnings,omitempty"`
 }
 
 // Run executes the end-to-end One Pace catalog scrape, writing data/index.json
@@ -206,6 +217,10 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 	if strings.TrimSpace(rssURL) == "" {
 		rssURL = DefaultRSSURL
 	}
+	watchURL := strings.TrimSpace(opts.WatchURL)
+	if watchURL == "" {
+		watchURL = DefaultWatchURL
+	}
 	staticDir := filepath.Join(dataDir, "static")
 
 	arcOrder, prefixes, err := parseArcOrder(arcsPath)
@@ -238,6 +253,11 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 	if rss == nil && opts.RSSEnabled {
 		rss = NewRSSClient(rssURL, logger)
 	}
+	watch := opts.Watch
+	watchEnabled := opts.WatchEnabled || watch != nil
+	if watch == nil && watchEnabled {
+		watch = NewWatchClient(watchURL, cacheDir, logger)
+	}
 	subtitles := opts.Subtitles
 	if subtitles == nil {
 		subtitles = NewSubtitleConverter(subtitlesDir, staticDir)
@@ -252,6 +272,13 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 	if opts.RSSEnabled && rss != nil {
 		if fetched := rss.Fetch(ctx); fetched != nil {
 			rssIdx = fetched
+		}
+	}
+
+	watchIdx := NewWatchIndex()
+	if watchEnabled && watch != nil {
+		if fetched := watch.FetchIndex(ctx); fetched != nil {
+			watchIdx = fetched
 		}
 	}
 
@@ -398,6 +425,21 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 			summary.RSSEnriched++
 		}
 
+		var epThumb string
+		if regCRC != "" {
+			if we, hasWatch := watchIdx.ByCRC32[regCRC]; hasWatch {
+				if we.ThumbnailURL != "" {
+					epThumb = we.ThumbnailURL
+				}
+				if we.PixeldrainHref != "" && watch != nil {
+					if pdID := watch.ResolvePixeldrainID(ctx, we); pdID != "" {
+						variant.PixeldrainID = pdID
+						summary.PixeldrainLinked++
+					}
+				}
+			}
+		}
+
 		variants := []catalog.StreamVariant{variant}
 
 		extItem, hasExt := rssIdx.LookupExtendedCut(ep.Arc, ep.Number)
@@ -418,7 +460,7 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 						warn("extended cut torrent had no matching file; keeping regular variant",
 							"id", id, "extInfoHash", extHash, "extCRC32", extCRC)
 					} else {
-						variants = append(variants, catalog.StreamVariant{
+						extVariant := catalog.StreamVariant{
 							Variant:        "extended",
 							Source:         "onepace",
 							InfoHash:       extHash,
@@ -432,7 +474,16 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 							Dubtitles:      extItem.Dubtitles,
 							Trackers:       mergeTrackers(extTorrent.Trackers, extItem.Trackers),
 							Subtitles:      subs,
-						})
+						}
+						if extCRC != "" {
+							if we, hasWatch := watchIdx.ByCRC32[extCRC]; hasWatch && we.PixeldrainHref != "" && watch != nil {
+								if pdID := watch.ResolvePixeldrainID(ctx, we); pdID != "" {
+									extVariant.PixeldrainID = pdID
+									summary.PixeldrainLinked++
+								}
+							}
+						}
+						variants = append(variants, extVariant)
 						summary.ExtendedVariants++
 					}
 				}
@@ -475,13 +526,17 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 			MangaChapters: mangaChapters,
 			Variants:      variants,
 		}
+		if epThumb != "" {
+			summary.ThumbnailsAttached++
+		}
 		videos = append(videos, catalog.Video{
-			Season:   season,
-			Episode:  ep.Number,
-			ID:       id,
-			Title:    ep.Title,
-			Overview: ep.Overview,
-			Released: released,
+			Season:    season,
+			Episode:   ep.Number,
+			ID:        id,
+			Title:     ep.Title,
+			Overview:  ep.Overview,
+			Released:  released,
+			Thumbnail: epThumb,
 		})
 		if ep.Number > maxEpBySeason[season] {
 			maxEpBySeason[season] = ep.Number
@@ -537,12 +592,17 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 				},
 			},
 		}
+		kaiThumb := strings.TrimSpace(ke.Thumbnail)
+		if kaiThumb != "" {
+			summary.ThumbnailsAttached++
+		}
 		videos = append(videos, catalog.Video{
-			Season:   season,
-			Episode:  epNum,
-			ID:       id,
-			Title:    ke.Title,
-			Released: ke.Released,
+			Season:    season,
+			Episode:   epNum,
+			ID:        id,
+			Title:     ke.Title,
+			Released:  ke.Released,
+			Thumbnail: kaiThumb,
 		})
 		summary.KaiEpisodes++
 	}
@@ -616,6 +676,8 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 		"kaiEpisodes", summary.KaiEpisodes,
 		"extendedVariants", summary.ExtendedVariants,
 		"rssEnriched", summary.RSSEnriched,
+		"thumbnailsAttached", summary.ThumbnailsAttached,
+		"pixeldrainLinked", summary.PixeldrainLinked,
 		"removedSubtitles", summary.RemovedSubtitles,
 		"warnings", len(summary.Warnings),
 	)
@@ -777,7 +839,7 @@ func buildSeriesMeta(videos []catalog.Video) catalog.MetaResponse {
 			Genres:      []string{"Animation", "Fantasy", "Comedy", "Adventure", "Action"},
 			Description: "One Pace is a fan project that recuts the One Piece anime in an endeavor to bring it more in line with the pacing of the original manga by Eiichiro Oda. The team accomplishes this by removing filler scenes not present in the source material. This process requires meticulous editing and quality control to ensure seamless music and transitions.",
 			Director:    []string{"Toei Animation"},
-			Logo:        "https://onepace.net/images/one-pace-logo.svg",
+			Logo:        "https://onepace-data.vasujain.me/assets/one-pace-logo.svg",
 			Background:  "https://wallpaperaccess.com/full/1188345.png",
 			Videos:      videos,
 		},

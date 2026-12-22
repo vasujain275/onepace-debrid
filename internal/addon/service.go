@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 
@@ -30,6 +31,47 @@ var readyStates = map[string]bool{
 	"paused":    true,
 }
 
+// streamIDPrefixes lists all 37 arc prefixes from config/arcs.json with trailing "_".
+var streamIDPrefixes = []string{
+	"AL_",
+	"AM_",
+	"AR_",
+	"BA_",
+	"BUGGYS_CREW_",
+	"COVER_KOBYMEPPO_",
+	"COVER_SHSS_",
+	"DI_",
+	"DR_",
+	"EH_",
+	"EN_",
+	"FI_",
+	"GA_",
+	"IM_",
+	"JA_",
+	"LI_",
+	"LO_",
+	"LR_",
+	"MA_",
+	"OR_",
+	"PEN_",
+	"PH_",
+	"PW_",
+	"REV_",
+	"RM_",
+	"RO_",
+	"RTS_",
+	"SAB_",
+	"SK_",
+	"SP_",
+	"SY_",
+	"TB_",
+	"WA_",
+	"WC_",
+	"WH_",
+	"WS_",
+	"ZO_",
+}
+
 // Service implements Stremio addon manifest, catalog, meta, stream, and playback logic.
 type Service struct {
 	Store           *catalog.Store
@@ -49,11 +91,10 @@ func (s *Service) Manifest(cfg *security.UserConfig, passwordRequired bool) Mani
 		Name:        "One Pace Debrid",
 		Description: "One Pace & One Piece Kai with TorBox debrid and optional P2P fallback.",
 		Types:       []string{"series"},
-		IDPrefixes:  []string{"onepace"},
 		Resources: []any{
 			"catalog",
-			ManifestResource{Name: "meta", Types: []string{"series"}},
-			"stream",
+			ManifestResource{Name: "meta", Types: []string{"series"}, IDPrefixes: []string{"onepace"}},
+			ManifestResource{Name: "stream", Types: []string{"series"}, IDPrefixes: slices.Clone(streamIDPrefixes)},
 		},
 		Catalogs: []ManifestCatalog{
 			{
@@ -132,6 +173,23 @@ func (s *Service) Streams(ctx context.Context, episodeID string, cfg security.Us
 				},
 			})
 		}
+	}
+
+	for _, v := range variants {
+		if !isValidPixeldrainID(v.PixeldrainID) {
+			continue
+		}
+		variantName := normalizeVariantName(v.Variant)
+		streams = append(streams, StreamObject{
+			Name:      formatStreamName("[PD]", v.Resolution),
+			Title:     formatStreamTitle(ep, v, "Direct HTTPS (Pixeldrain)"),
+			URL:       "https://pixeldrain.net/api/file/" + v.PixeldrainID,
+			Subtitles: rewriteSubtitles(subBase, v.Subtitles),
+			BehaviorHints: &StreamBehaviorHints{
+				BingeGroup: "onepace-debrid-pd-" + v.Source + "-" + variantName,
+				Filename:   v.FileName,
+			},
+		})
 	}
 
 	if cfg.TorBoxKey == "" || cfg.P2PFallback {
@@ -332,7 +390,7 @@ func formatStreamName(label, resolution string) string {
 	return name
 }
 
-func formatStreamTitle(ep catalog.EpisodeEntry, v catalog.StreamVariant) string {
+func formatStreamTitle(ep catalog.EpisodeEntry, v catalog.StreamVariant, extraBadges ...string) string {
 	var lines []string
 	if t := strings.TrimSpace(ep.Title); t != "" {
 		lines = append(lines, t)
@@ -345,6 +403,7 @@ func formatStreamTitle(ep catalog.EpisodeEntry, v catalog.StreamVariant) string 
 	if strings.EqualFold(strings.TrimSpace(v.Variant), "extended") {
 		badges = append(badges, "Extended Cut")
 	}
+	badges = append(badges, extraBadges...)
 	if strings.EqualFold(strings.TrimSpace(v.Source), "kai") {
 		badges = append(badges, "One Piece Kai (Hardcoded Sub)")
 	}
@@ -480,6 +539,20 @@ func validateDownloadURL(dlURL string) error {
 		return errors.New("addon: refused requestdl API download link")
 	}
 	return nil
+}
+
+func isValidPixeldrainID(id string) bool {
+	if id == "" {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isAlphaNum := (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		if !isAlphaNum {
+			return false
+		}
+	}
+	return true
 }
 
 func scrubSecret(s, secret string) string {

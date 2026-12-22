@@ -71,6 +71,8 @@ func runScrape() error {
 	subtitlesDir := env.GetString("SUBTITLES_DIR", "./scripts/subtitles/main/Release/Final Subs")
 	rssURL := env.GetString("RSS_URL", scraper.DefaultRSSURL)
 	rssEnabled := env.GetBool("RSS_ENABLED", true)
+	watchURL := env.GetString("WATCH_URL", scraper.DefaultWatchURL)
+	watchEnabled := env.GetBool("WATCH_ENABLED", true)
 	logLevel := env.GetString("LOG_LEVEL", "info")
 	logFormat := env.GetString("LOG_FORMAT", "json")
 	logger := logging.New(logLevel, logFormat, os.Stderr)
@@ -86,6 +88,8 @@ func runScrape() error {
 		KaiPath:      filepath.Join("config", "kai.json"),
 		RSSEnabled:   rssEnabled,
 		RSSURL:       rssURL,
+		WatchEnabled: watchEnabled,
+		WatchURL:     watchURL,
 		APIKey:       apiKey,
 		Logger:       logger,
 	})

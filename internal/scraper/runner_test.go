@@ -91,6 +91,19 @@ func (f *fakeRSS) Fetch(context.Context) *RSSIndex {
 	return f.idx
 }
 
+type fakeWatch struct {
+	idx   *WatchIndex
+	pdIDs map[string]string
+}
+
+func (f *fakeWatch) FetchIndex(context.Context) *WatchIndex {
+	return f.idx
+}
+
+func (f *fakeWatch) ResolvePixeldrainID(_ context.Context, entry WatchEntry) string {
+	return f.pdIDs[entry.CRC32]
+}
+
 type fakeSubtitles struct {
 	byID map[string][]catalog.SubtitleRef
 	err  error
@@ -149,7 +162,7 @@ func TestRunFullScrape(t *testing.T) {
 		Episodes: []KaiEpisode{
 			{Arc: "Romance Dawn", Title: "Already Covered", AnimeEpisodes: "1-2"},
 			{Arc: "Romance Dawn", Title: "Natural Born King"}, // placeholder with empty anime_episodes
-			{Arc: "Orange Town", Title: "Buggy the Clown", AnimeEpisodes: "5-6", Released: "1999-12-29T00:00:00.000Z"},
+			{Arc: "Orange Town", Title: "Buggy the Clown", Thumbnail: "https://img.crunchyroll.example/buggy.jpg", AnimeEpisodes: "5-6", Released: "1999-12-29T00:00:00.000Z"},
 		},
 	}
 	arcsPath, kaiPath := writeTestConfigs(t, tmp, kai)
@@ -185,6 +198,19 @@ func TestRunFullScrape(t *testing.T) {
 	rssIdx.ByInfoHash[hashRO1] = ro1RSS
 	rssIdx.ByCRC32["AAAAAAAA"] = ro1RSS
 	rssIdx.ByEpisodeCut[EpisodeCutKey{Arc: "romance dawn", Episode: 1, Cut: "extended"}] = ro1Ext
+
+	watchIdx := NewWatchIndex()
+	watchIdx.ByCRC32["AAAAAAAA"] = WatchEntry{
+		Slug:           "romance-dawn-01",
+		CRC32:          "AAAAAAAA",
+		ThumbnailURL:   "https://onepace.net/_next/static/media/ro1.jpg",
+		PixeldrainHref: "/go/romance-dawn-01?crc32=AAAAAAAA",
+	}
+	watchIdx.ByCRC32["BBBBBBBB"] = WatchEntry{
+		Slug:           "romance-dawn-01-ext",
+		CRC32:          "BBBBBBBB",
+		PixeldrainHref: "/go/romance-dawn-01-ext?crc32=BBBBBBBB",
+	}
 
 	seenURLs := make(map[string][]string)
 	fixedNow := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
@@ -262,6 +288,13 @@ func TestRunFullScrape(t *testing.T) {
 			},
 		},
 		RSS: &fakeRSS{idx: rssIdx},
+		Watch: &fakeWatch{
+			idx: watchIdx,
+			pdIDs: map[string]string{
+				"AAAAAAAA": "PDreg123",
+				"BBBBBBBB": "PDext456",
+			},
+		},
 		Subtitles: &fakeSubtitles{
 			byID: map[string][]catalog.SubtitleRef{
 				"RO_1": {{ID: "RO_1_eng", Lang: "eng", Path: "static/RO_1_eng.srt"}},
@@ -286,6 +319,12 @@ func TestRunFullScrape(t *testing.T) {
 	}
 	if summary.RSSEnriched != 1 {
 		t.Fatalf("RSSEnriched = %d, want 1", summary.RSSEnriched)
+	}
+	if summary.ThumbnailsAttached != 2 {
+		t.Fatalf("ThumbnailsAttached = %d, want 2", summary.ThumbnailsAttached)
+	}
+	if summary.PixeldrainLinked != 2 {
+		t.Fatalf("PixeldrainLinked = %d, want 2", summary.PixeldrainLinked)
 	}
 	if summary.RemovedSubtitles != 1 {
 		t.Fatalf("RemovedSubtitles = %d, want 1", summary.RemovedSubtitles)
@@ -339,8 +378,14 @@ func TestRunFullScrape(t *testing.T) {
 	if ro1.Variants[1].Variant != "extended" || ro1.Variants[1].InfoHash != hashRO1Ext {
 		t.Fatalf("unexpected RO_1 extended variant: %+v", ro1.Variants[1])
 	}
+	if ro1.Variants[0].PixeldrainID != "PDreg123" {
+		t.Fatalf("RO_1 regular PixeldrainID = %q, want PDreg123", ro1.Variants[0].PixeldrainID)
+	}
 	if len(ro1.Variants[1].Subtitles) != 1 {
 		t.Fatalf("expected extended variant to reuse regular subtitles, got %+v", ro1.Variants[1].Subtitles)
+	}
+	if ro1.Variants[1].PixeldrainID != "PDext456" {
+		t.Fatalf("RO_1 extended PixeldrainID = %q, want PDext456", ro1.Variants[1].PixeldrainID)
 	}
 
 	or1 := idx.Episodes["OR_1"]
@@ -364,6 +409,9 @@ func TestRunFullScrape(t *testing.T) {
 	if meta.Meta.ID != "onepace" || meta.Meta.Name != "One Pace" {
 		t.Fatalf("unexpected series meta: %+v", meta.Meta)
 	}
+	if meta.Meta.Logo != "https://onepace-data.vasujain.me/assets/one-pace-logo.svg" {
+		t.Fatalf("meta.Logo = %q, want https://onepace-data.vasujain.me/assets/one-pace-logo.svg", meta.Meta.Logo)
+	}
 	wantIDs := []string{"RO_1", "RO_2", "OR_1"}
 	if len(meta.Meta.Videos) != len(wantIDs) {
 		t.Fatalf("len(Videos) = %d, want %d", len(meta.Meta.Videos), len(wantIDs))
@@ -375,6 +423,12 @@ func TestRunFullScrape(t *testing.T) {
 	}
 	if meta.Meta.Videos[0].Season != 1 || meta.Meta.Videos[2].Season != 2 {
 		t.Fatalf("unexpected season ordering: %+v", meta.Meta.Videos)
+	}
+	if meta.Meta.Videos[0].Thumbnail != "https://onepace.net/_next/static/media/ro1.jpg" {
+		t.Fatalf("RO_1 Thumbnail = %q, want watch still URL", meta.Meta.Videos[0].Thumbnail)
+	}
+	if meta.Meta.Videos[2].Thumbnail != "https://img.crunchyroll.example/buggy.jpg" {
+		t.Fatalf("OR_1 Kai Thumbnail = %q, want kai.json thumbnail", meta.Meta.Videos[2].Thumbnail)
 	}
 
 	assertVersionManifest(t, dataDir, len(idx.Episodes), false)
