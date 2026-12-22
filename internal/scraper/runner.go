@@ -133,7 +133,7 @@ type RSSSource interface {
 	Fetch(ctx context.Context) *RSSIndex
 }
 
-// WatchSource fetches official episode thumbnails and Pixeldrain redirect IDs.
+// WatchSource fetches Pixeldrain redirect IDs for episodes.
 type WatchSource interface {
 	FetchIndex(ctx context.Context) *WatchIndex
 	ResolvePixeldrainID(ctx context.Context, entry WatchEntry) string
@@ -159,12 +159,13 @@ type ScrapeOptions struct {
 	Logger       *slog.Logger
 	Now          func() time.Time
 
-	Sheets    EpisodeSource
-	Nyaa      NyaaResolver
-	Torrents  TorrentStore
-	RSS       RSSSource
-	Watch     WatchSource
-	Subtitles SubtitleSource
+	Sheets     EpisodeSource
+	Nyaa       NyaaResolver
+	Torrents   TorrentStore
+	RSS        RSSSource
+	Watch      WatchSource
+	Thumbnails ThumbnailSource
+	Subtitles  SubtitleSource
 }
 
 // ScrapeSummary reports counts and non-fatal warnings from a scrape run.
@@ -258,6 +259,10 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 	if watch == nil && watchEnabled {
 		watch = NewWatchClient(watchURL, cacheDir, logger)
 	}
+	thumbSource := opts.Thumbnails
+	if thumbSource == nil && opts.Sheets == nil {
+		thumbSource = NewTVMazeClient(DefaultTVMazeEpisodesURL, logger)
+	}
 	subtitles := opts.Subtitles
 	if subtitles == nil {
 		subtitles = NewSubtitleConverter(subtitlesDir, staticDir)
@@ -279,6 +284,13 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 	if watchEnabled && watch != nil {
 		if fetched := watch.FetchIndex(ctx); fetched != nil {
 			watchIdx = fetched
+		}
+	}
+
+	thumbs := map[int]string{}
+	if thumbSource != nil {
+		if fetched := thumbSource.FetchThumbnails(ctx); fetched != nil {
+			thumbs = fetched
 		}
 	}
 
@@ -425,17 +437,11 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 			summary.RSSEnriched++
 		}
 
-		var epThumb string
 		if regCRC != "" {
-			if we, hasWatch := watchIdx.ByCRC32[regCRC]; hasWatch {
-				if we.ThumbnailURL != "" {
-					epThumb = we.ThumbnailURL
-				}
-				if we.PixeldrainHref != "" && watch != nil {
-					if pdID := watch.ResolvePixeldrainID(ctx, we); pdID != "" {
-						variant.PixeldrainID = pdID
-						summary.PixeldrainLinked++
-					}
+			if we, hasWatch := watchIdx.ByCRC32[regCRC]; hasWatch && we.PixeldrainHref != "" && watch != nil {
+				if pdID := watch.ResolvePixeldrainID(ctx, we); pdID != "" {
+					variant.PixeldrainID = pdID
+					summary.PixeldrainLinked++
 				}
 			}
 		}
@@ -490,6 +496,7 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 			}
 		}
 
+		var epThumb string
 		if ep.AnimeEpisodes != "" {
 			nums, parseErr := GetCoveredAnimeEpisodes(ep.AnimeEpisodes)
 			if parseErr != nil {
@@ -498,6 +505,9 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 			} else {
 				for _, n := range nums {
 					coveredAnime[n] = true
+				}
+				if len(nums) > 0 {
+					epThumb = thumbs[nums[0]]
 				}
 			}
 		}
@@ -593,6 +603,9 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 			},
 		}
 		kaiThumb := strings.TrimSpace(ke.Thumbnail)
+		if kaiThumb == "" && len(nums) > 0 {
+			kaiThumb = thumbs[nums[0]]
+		}
 		if kaiThumb != "" {
 			summary.ThumbnailsAttached++
 		}

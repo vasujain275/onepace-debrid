@@ -104,6 +104,14 @@ func (f *fakeWatch) ResolvePixeldrainID(_ context.Context, entry WatchEntry) str
 	return f.pdIDs[entry.CRC32]
 }
 
+type fakeThumbnails struct {
+	byEp map[int]string
+}
+
+func (f *fakeThumbnails) FetchThumbnails(context.Context) map[int]string {
+	return f.byEp
+}
+
 type fakeSubtitles struct {
 	byID map[string][]catalog.SubtitleRef
 	err  error
@@ -163,6 +171,7 @@ func TestRunFullScrape(t *testing.T) {
 			{Arc: "Romance Dawn", Title: "Already Covered", AnimeEpisodes: "1-2"},
 			{Arc: "Romance Dawn", Title: "Natural Born King"}, // placeholder with empty anime_episodes
 			{Arc: "Orange Town", Title: "Buggy the Clown", Thumbnail: "https://img.crunchyroll.example/buggy.jpg", AnimeEpisodes: "5-6", Released: "1999-12-29T00:00:00.000Z"},
+			{Arc: "Orange Town", Title: "Chouchou", AnimeEpisodes: "7-8", Released: "2000-01-05T00:00:00.000Z"},
 		},
 	}
 	arcsPath, kaiPath := writeTestConfigs(t, tmp, kai)
@@ -295,6 +304,13 @@ func TestRunFullScrape(t *testing.T) {
 				"BBBBBBBB": "PDext456",
 			},
 		},
+		Thumbnails: &fakeThumbnails{
+			byEp: map[int]string{
+				1: "https://static.tvmaze.com/uploads/images/original_untouched/ep1.jpg",
+				5: "https://static.tvmaze.com/uploads/images/original_untouched/ep5.jpg",
+				7: "https://static.tvmaze.com/uploads/images/original_untouched/ep7.jpg",
+			},
+		},
 		Subtitles: &fakeSubtitles{
 			byID: map[string][]catalog.SubtitleRef{
 				"RO_1": {{ID: "RO_1_eng", Lang: "eng", Path: "static/RO_1_eng.srt"}},
@@ -308,11 +324,11 @@ func TestRunFullScrape(t *testing.T) {
 	if summary.OnePaceEpisodes != 2 {
 		t.Fatalf("OnePaceEpisodes = %d, want 2", summary.OnePaceEpisodes)
 	}
-	if summary.KaiEpisodes != 1 {
-		t.Fatalf("KaiEpisodes = %d, want 1", summary.KaiEpisodes)
+	if summary.KaiEpisodes != 2 {
+		t.Fatalf("KaiEpisodes = %d, want 2", summary.KaiEpisodes)
 	}
-	if summary.Episodes != 3 {
-		t.Fatalf("Episodes = %d, want 3", summary.Episodes)
+	if summary.Episodes != 4 {
+		t.Fatalf("Episodes = %d, want 4", summary.Episodes)
 	}
 	if summary.ExtendedVariants != 1 {
 		t.Fatalf("ExtendedVariants = %d, want 1", summary.ExtendedVariants)
@@ -320,8 +336,8 @@ func TestRunFullScrape(t *testing.T) {
 	if summary.RSSEnriched != 1 {
 		t.Fatalf("RSSEnriched = %d, want 1", summary.RSSEnriched)
 	}
-	if summary.ThumbnailsAttached != 2 {
-		t.Fatalf("ThumbnailsAttached = %d, want 2", summary.ThumbnailsAttached)
+	if summary.ThumbnailsAttached != 3 {
+		t.Fatalf("ThumbnailsAttached = %d, want 3", summary.ThumbnailsAttached)
 	}
 	if summary.PixeldrainLinked != 2 {
 		t.Fatalf("PixeldrainLinked = %d, want 2", summary.PixeldrainLinked)
@@ -358,8 +374,8 @@ func TestRunFullScrape(t *testing.T) {
 	if idx.SchemaVersion != 1 {
 		t.Fatalf("SchemaVersion = %d, want 1", idx.SchemaVersion)
 	}
-	if len(idx.Episodes) != 3 {
-		t.Fatalf("len(Episodes) = %d, want 3", len(idx.Episodes))
+	if len(idx.Episodes) != 4 {
+		t.Fatalf("len(Episodes) = %d, want 4", len(idx.Episodes))
 	}
 
 	ro1 := idx.Episodes["RO_1"]
@@ -412,7 +428,7 @@ func TestRunFullScrape(t *testing.T) {
 	if meta.Meta.Logo != "https://onepace-data.vasujain.me/assets/one-pace-logo.svg" {
 		t.Fatalf("meta.Logo = %q, want https://onepace-data.vasujain.me/assets/one-pace-logo.svg", meta.Meta.Logo)
 	}
-	wantIDs := []string{"RO_1", "RO_2", "OR_1"}
+	wantIDs := []string{"RO_1", "RO_2", "OR_1", "OR_2"}
 	if len(meta.Meta.Videos) != len(wantIDs) {
 		t.Fatalf("len(Videos) = %d, want %d", len(meta.Meta.Videos), len(wantIDs))
 	}
@@ -424,11 +440,17 @@ func TestRunFullScrape(t *testing.T) {
 	if meta.Meta.Videos[0].Season != 1 || meta.Meta.Videos[2].Season != 2 {
 		t.Fatalf("unexpected season ordering: %+v", meta.Meta.Videos)
 	}
-	if meta.Meta.Videos[0].Thumbnail != "https://onepace.net/_next/static/media/ro1.jpg" {
-		t.Fatalf("RO_1 Thumbnail = %q, want watch still URL", meta.Meta.Videos[0].Thumbnail)
+	if meta.Meta.Videos[0].Thumbnail != "https://static.tvmaze.com/uploads/images/original_untouched/ep1.jpg" {
+		t.Fatalf("RO_1 Thumbnail = %q, want TVMaze episode 1 URL (not onepace.net)", meta.Meta.Videos[0].Thumbnail)
+	}
+	if meta.Meta.Videos[1].Thumbnail != "" {
+		t.Fatalf("RO_2 Thumbnail = %q, want empty when TVMaze has no entry", meta.Meta.Videos[1].Thumbnail)
 	}
 	if meta.Meta.Videos[2].Thumbnail != "https://img.crunchyroll.example/buggy.jpg" {
 		t.Fatalf("OR_1 Kai Thumbnail = %q, want kai.json thumbnail", meta.Meta.Videos[2].Thumbnail)
+	}
+	if meta.Meta.Videos[3].Thumbnail != "https://static.tvmaze.com/uploads/images/original_untouched/ep7.jpg" {
+		t.Fatalf("OR_2 Kai Thumbnail = %q, want TVMaze fallback URL", meta.Meta.Videos[3].Thumbnail)
 	}
 
 	assertVersionManifest(t, dataDir, len(idx.Episodes), false)
