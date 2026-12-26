@@ -16,7 +16,7 @@
     <a href="https://github.com/vasujain275/onepace-debrid/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/vasujain275/onepace-debrid/ci.yml?style=flat-square&label=CI" alt="CI status" /></a>
     <a href="https://github.com/vasujain275/onepace-debrid/actions/workflows/scrape.yml"><img src="https://img.shields.io/github/actions/workflow/status/vasujain275/onepace-debrid/scrape.yml?style=flat-square&label=data%20sync" alt="Data sync status" /></a>
     <img src="https://img.shields.io/badge/Go-1.26-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26" />
-    <a href="https://onepace.vasujain.me"><img src="https://img.shields.io/badge/live-onepace.vasujain.me-10B981?style=flat-square" alt="Live instance" /></a>
+    <a href="https://onepace.191227.xyz"><img src="https://img.shields.io/badge/live-onepace.191227.xyz-10B981?style=flat-square" alt="Live instance" /></a>
   </p>
 
   <p align="center">
@@ -47,7 +47,7 @@ Made possible by [One Pace](https://onepace.net), One Piece Kai, [Stremio](https
 
 ## Try It Free
 
-Head over to **[onepace.vasujain.me/configure](https://onepace.vasujain.me/configure)** to get set up in under a minute.
+Head over to **[onepace.191227.xyz/configure](https://onepace.191227.xyz/configure)** to get set up in under a minute.
 
 It is free to use with no account required, and nothing is saved on the server. Bring your own TorBox API key for instant debrid streaming, or skip it to watch via Pixeldrain direct streams or P2P.
 

@@ -2,7 +2,7 @@
 
 ## Current Status
 
-**`v0.3.1` live** at [`https://onepace.vasujain.me`](https://onepace.vasujain.me) with static catalog & assets hosted on Cloudflare Pages at [`https://onepace-data.vasujain.me`](https://onepace-data.vasujain.me) (`one-pace-logo.svg`, `CORS *`).
+**`v0.3.1` live** at [`https://onepace.191227.xyz`](https://onepace.191227.xyz) with static catalog & assets hosted on Cloudflare Pages at [`https://onepace-data.191227.xyz`](https://onepace-data.191227.xyz) (`one-pace-logo.svg`, `CORS *`).
 
 Single Go `1.26.0` binary (`onepace` with `serve`, `scrape`, `version`), `chi/v5`, `templ v0.3.1118`, vendored `htmx v2.0.4`, zero database, zero Node/npm build, stateless `internal/security` config tokens (`v1e.` AES-256-GCM + HMAC-SHA256), 5-source `internal/scraper` pipeline (Google Sheets, `onepace.net/en/releases/rss.xml`, `onepace.net/en/watch` Pixeldrain IDs via incremental `cache/pixeldrain.json`, TVMaze anime `id=1505` with **475/475** thumbnails, and `one-pace/one-pace-public-subtitles` with `20 MiB` post-strip cap), ordered **`TorBox → Pixeldrain ([PD]) → P2P`** stream tiers, per-resource manifest `idPrefixes` (`meta: ["onepace"]`, `stream:` 37 arc prefixes), empty-body `302` redirect on `/play`, lock-free `atomic.Pointer` catalog `Store`, embedded `caching.mp4`, Grand Line configure UI (`internal/configure`), `17 MB` non-root Docker image, 6-hour scrape/Pages workflow, and compiled-router E2E tests (`internal/addon/e2e_test.go`).
 

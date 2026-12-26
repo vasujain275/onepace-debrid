@@ -1,6 +1,6 @@
 # Architecture — `onepace-debrid`
 
-> **Status:** `v0.3.1` live on `https://onepace.vasujain.me` with static catalog feed on `https://onepace-data.vasujain.me`.
+> **Status:** `v0.3.1` live on `https://onepace.191227.xyz` with static catalog feed on `https://onepace-data.191227.xyz`.
 
 ## 1. Locked-In Architectural Decisions
 
@@ -14,7 +14,7 @@
 | **Debrid & Playback** | Thin `debrid.Provider` interface; **TorBox-only in v1**. Stream tiers ordered **`TorBox → Pixeldrain ([PD]) → P2P`**. Lazy `/play` resolution (no `createtorrent` during `/stream`); `requestdl` called with `redirect=false` returning an empty-body `302` to signed CDN URL; uncached downloads redirect to embedded `caching.mp4` while pending. `[PD]` emits direct HTTPS `https://pixeldrain.net/api/file/<id>` streams when resolved | **Implemented** (`internal/debrid`, TorBox client, `internal/assets`, `/stream` & `/play` routes) | Prevents account pollution while browsing, adds direct HTTPS fallback, supports test fakes/future providers, and keeps raw user API keys out of `Location` headers and logs. |
 | **User Config & Security** | Stateless `/c/{token}/...` URLs: `v1p.` base64url JSON in dev, `v1e.` AES-256-GCM when `CONFIG_SECRET` is set. Optional `ADDON_PASSWORD` gates `/configure` generation and HMAC-SHA256 signs tokens. No server-side `TORBOX_API_KEY` | **Implemented** (`internal/security`, addon & configure HTTP token/password guards) | Multi-user isolation with zero server-side secret storage and no shared public quota drain. |
 | **Web UI** | Go `templ` (`v0.3.1118`) + vendored `htmx` v2.0.4 + embedded CSS (One Piece Grand Line dark theme; zero external JS/CSS/font CDNs; no Node/npm build) | **Implemented** (Slice 4.2, `internal/configure/`) | Type-safe templates compiled directly into the Go binary with interactive key verification and Wanted-poster install card generation. |
-| **Data Sources & Freshness** | 5 live sources: Google Sheets canonical metadata + `onepace.net/en/releases/rss.xml` + `onepace.net/en/watch` (Pixeldrain IDs) + TVMaze anime `id=1505` (thumbnails) + `one-pace-public-subtitles` (`20 MiB` post-strip cap) + `config/kai.json` gap-filler; `cf-pages/assets/one-pace-logo.svg` served via CF Pages (`CORS *`). 6-hour GitHub Actions scrape deploys to `https://onepace-data.vasujain.me` | **Implemented** (`internal/scraper`, `.github/workflows/scrape.yml`, `cf-pages/`) | Keeps serving container static and free of `GOOGLE_API_KEY` / `ffmpeg` runtime dependencies. |
+| **Data Sources & Freshness** | 5 live sources: Google Sheets canonical metadata + `onepace.net/en/releases/rss.xml` + `onepace.net/en/watch` (Pixeldrain IDs) + TVMaze anime `id=1505` (thumbnails) + `one-pace-public-subtitles` (`20 MiB` post-strip cap) + `config/kai.json` gap-filler; `cf-pages/assets/one-pace-logo.svg` served via CF Pages (`CORS *`). 6-hour GitHub Actions scrape deploys to `https://onepace-data.191227.xyz` | **Implemented** (`internal/scraper`, `.github/workflows/scrape.yml`, `cf-pages/`) | Keeps serving container static and free of `GOOGLE_API_KEY` / `ffmpeg` runtime dependencies. |
 | **Clients & Identity** | Stremio (`stremio://`) + Nuvio (`https://`), manifest ID `dev.vasujain.onepace-debrid` | **Implemented** (addon protocol Slice 4.1 + configure UI Slice 4.2) | Standard Stremio addon protocol; distinct ID avoids colliding with upstream addon. |
 
 ## 2. Request Lifecycle & Route Table (Slices 4.1–4.2)
@@ -67,6 +67,6 @@ Server lifecycle: `ReadHeaderTimeout: 10s`, `WriteTimeout: 30s`, `IdleTimeout: 1
 
 ## 4. Deployment & Verification (`v0.3.1`)
 
-- **Container & CI:** Multi-stage static `Dockerfile` (`17 MB`, UID `10001`), `docker-compose.yaml`, `ci.yml`, `scrape.yml` (6-hour Cloudflare Pages Direct Upload to `https://onepace-data.vasujain.me` including `cf-pages/assets/one-pace-logo.svg` with `CORS *`), and `release-version.yml`.
-- **Series Logo:** Hosted on Cloudflare Pages at `https://onepace-data.vasujain.me/assets/one-pace-logo.svg` (`Access-Control-Allow-Origin: *`).
+- **Container & CI:** Multi-stage static `Dockerfile` (`17 MB`, UID `10001`), `docker-compose.yaml`, `ci.yml`, `scrape.yml` (6-hour Cloudflare Pages Direct Upload to `https://onepace-data.191227.xyz` including `cf-pages/assets/one-pace-logo.svg` with `CORS *`), and `release-version.yml`.
+- **Series Logo:** Hosted on Cloudflare Pages at `https://onepace-data.191227.xyz/assets/one-pace-logo.svg` (`Access-Control-Allow-Origin: *`).
 - **Verification:** Compiled-router E2E suite (`internal/addon/e2e_test.go`), live TorBox E2E verification, browser visual QA, and manual Stremio/Nuvio checks in [`QA-CHECKLIST.md`](./QA-CHECKLIST.md).

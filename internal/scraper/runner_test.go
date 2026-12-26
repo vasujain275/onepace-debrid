@@ -425,8 +425,8 @@ func TestRunFullScrape(t *testing.T) {
 	if meta.Meta.ID != "onepace" || meta.Meta.Name != "One Pace" {
 		t.Fatalf("unexpected series meta: %+v", meta.Meta)
 	}
-	if meta.Meta.Logo != "https://onepace-data.vasujain.me/assets/one-pace-logo.svg" {
-		t.Fatalf("meta.Logo = %q, want https://onepace-data.vasujain.me/assets/one-pace-logo.svg", meta.Meta.Logo)
+	if meta.Meta.Logo != "https://onepace-data.191227.xyz/assets/one-pace-logo.svg" {
+		t.Fatalf("meta.Logo = %q, want https://onepace-data.191227.xyz/assets/one-pace-logo.svg", meta.Meta.Logo)
 	}
 	wantIDs := []string{"RO_1", "RO_2", "OR_1", "OR_2"}
 	if len(meta.Meta.Videos) != len(wantIDs) {

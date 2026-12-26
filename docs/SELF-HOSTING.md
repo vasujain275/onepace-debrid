@@ -14,7 +14,7 @@ Create a `.env` file pointing at the public Cloudflare Pages static data feed â€
 
 ```env
 CONFIG_SECRET=<paste-32-byte-base64-key>
-REMOTE_DATA_URL=https://onepace-data.vasujain.me
+REMOTE_DATA_URL=https://onepace-data.191227.xyz
 # Optional: poll interval for version.json (default 6h, with jitter)
 REMOTE_SYNC_INTERVAL=6h
 # Optional: gate /configure generation and HMAC-SHA256-sign all /c/{token}/* URLs
@@ -42,7 +42,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 ```sh
 cp .env.example .env
-# Edit .env with CONFIG_SECRET (REMOTE_DATA_URL defaults to https://onepace-data.vasujain.me)
+# Edit .env with CONFIG_SECRET (REMOTE_DATA_URL defaults to https://onepace-data.191227.xyz)
 docker compose up -d --build
 curl -fsS http://127.0.0.1:8080/healthz
 ```

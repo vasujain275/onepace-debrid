@@ -26,7 +26,7 @@ Code defaults come from [`cmd/onepace/api.go`](../cmd/onepace/api.go). Where [`.
 | `LOG_LEVEL` | `info` | `info` | `debug` \| `info` \| `warn` \| `error`. |
 | `LOG_FORMAT` | `json` | `json` | `json` \| `text` (writes to `stderr`). |
 | `DATA_DIR` | `.` | `.` | Local directory for `data/index.json`, `meta/series/onepace.json`, `catalog/series/seriesCatalog.json`, and `static/` (also used as warm-start fallback and best-effort cache when `REMOTE_DATA_URL` is set). |
-| `REMOTE_DATA_URL` | `""` | `https://onepace-data.vasujain.me` | Optional static CDN data feed (Cloudflare Pages). When set, syncs `version.json` + SHA-256-verified JSON artifacts via `ETag` and sets subtitle base URL to this origin. Empty = local `DATA_DIR` only. |
+| `REMOTE_DATA_URL` | `""` | `https://onepace-data.191227.xyz` | Optional static CDN data feed (Cloudflare Pages). When set, syncs `version.json` + SHA-256-verified JSON artifacts via `ETag` and sets subtitle base URL to this origin. Empty = local `DATA_DIR` only. |
 | `REMOTE_SYNC_INTERVAL` | `6h` | `6h` | Poll interval for `version.json` (plus random jitter up to `min(5m, interval/20)`). Values `<= 0` disable background polling. |
 | `TRUST_PROXY` | `true` | `true` | Enables reading `X-Forwarded-For` / `X-Real-IP` for client IP (rate limiting + TorBox `user_ip`) and `X-Forwarded-Proto` / `X-Forwarded-Host` for `BaseURL`. |
 | `CONFIG_SECRET` | `""` | `""` | Optional 32-byte standard base64 key (`openssl rand -base64 32`). Enables AES-256-GCM `v1e.` config tokens. Unset logs a loud startup `WARN` and falls back to unencrypted `v1p.` tokens. |

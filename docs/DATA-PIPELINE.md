@@ -20,7 +20,7 @@ This document covers the **implemented** data pipeline (`v0.3.1`): Google Sheets
 - **Implemented (`v0.3.1` enrichment & hosting):**
   - [`internal/scraper/watch.go`](../internal/scraper/watch.go) & [`watch_test.go`](../internal/scraper/watch_test.go) — `onepace.net/en/watch` Next.js RSC parser and rate-limited Pixeldrain redirect resolver with atomic `cache/pixeldrain.json`.
   - [`internal/scraper/thumbnails.go`](../internal/scraper/thumbnails.go) & [`thumbnails_test.go`](../internal/scraper/thumbnails_test.go) — TVMaze One Piece anime (`id=1505`) episode thumbnail fetcher.
-  - `cf-pages/assets/one-pace-logo.svg` — Static series logo deployed via Cloudflare Pages at `https://onepace-data.vasujain.me/assets/one-pace-logo.svg` (`Access-Control-Allow-Origin: *`).
+  - `cf-pages/assets/one-pace-logo.svg` — Static series logo deployed via Cloudflare Pages at `https://onepace-data.191227.xyz/assets/one-pace-logo.svg` (`Access-Control-Allow-Origin: *`).
 
 ---
 
@@ -51,7 +51,7 @@ The 6-hour scrape workflow (`.github/workflows/scrape.yml`) combines **5 live up
 4. **TVMaze anime `id=1505`** (`thumbnails.go`) — Single HTTP call to `https://api.tvmaze.com/shows/1505/episodes` returns 1,180/1,181 stills, covering **473** One Pace + **2** Crunchyroll Kai = **475/475** episodes. (Avoid `singlesearch?q=one piece`, which resolves to the live-action show `id=46065`.)
 5. **`one-pace/one-pace-public-subtitles`** (`subtitles.go`, `.github/workflows/scrape.yml`) — Checked out at `path: scripts/subtitles` to match `SUBTITLES_DIR` (`./scripts/subtitles/main/Release/Final Subs`). Converted `.srt` outputs are capped at **`20 MiB` post-strip** (below Cloudflare Pages' `25 MiB` per-file limit), removing and skipping 21 oversized typesetting `.srt` files (e.g. `EH_4_ara.srt`).
 
-- **Static logo asset:** `cf-pages/assets/one-pace-logo.svg` is copied into `dist-pages/assets/` and served from `https://onepace-data.vasujain.me/assets/one-pace-logo.svg` with `Access-Control-Allow-Origin: *` (referenced by `meta/series/onepace.json`).
+- **Static logo asset:** `cf-pages/assets/one-pace-logo.svg` is copied into `dist-pages/assets/` and served from `https://onepace-data.191227.xyz/assets/one-pace-logo.svg` with `Access-Control-Allow-Origin: *` (referenced by `meta/series/onepace.json`).
 
 ---
 

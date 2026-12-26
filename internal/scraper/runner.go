@@ -852,7 +852,7 @@ func buildSeriesMeta(videos []catalog.Video) catalog.MetaResponse {
 			Genres:      []string{"Animation", "Fantasy", "Comedy", "Adventure", "Action"},
 			Description: "One Pace is a fan project that recuts the One Piece anime in an endeavor to bring it more in line with the pacing of the original manga by Eiichiro Oda. The team accomplishes this by removing filler scenes not present in the source material. This process requires meticulous editing and quality control to ensure seamless music and transitions.",
 			Director:    []string{"Toei Animation"},
-			Logo:        "https://onepace-data.vasujain.me/assets/one-pace-logo.svg",
+			Logo:        "https://onepace-data.191227.xyz/assets/one-pace-logo.svg",
 			Background:  "https://wallpaperaccess.com/full/1188345.png",
 			Videos:      videos,
 		},
