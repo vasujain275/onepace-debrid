@@ -41,12 +41,13 @@ type VerifyBadgeData struct {
 }
 
 type InstallCardData struct {
-	StremioURL   string
-	ManifestURL  string
-	EditURL      string
-	Encrypted    bool
-	PasswordUsed bool
-	ModeLabel    string
+	StremioURL    string
+	StremioWebURL string
+	ManifestURL   string
+	EditURL       string
+	Encrypted     bool
+	PasswordUsed  bool
+	ModeLabel     string
 }
 
 type ErrorBannerData struct {
@@ -183,7 +184,7 @@ templ providerCard(p ProviderCardData, idx int, total int) {
 				type="button"
 				class="btn btn-secondary"
 				hx-post="/api/configure/verify"
-				hx-include="closest .provider-card"
+				hx-include="closest .provider-card, [name='existing_token']"
 				hx-target={ "#verify-result-" + p.ID }
 				hx-swap="innerHTML"
 				hx-indicator={ "#verify-spinner-" + p.ID }
@@ -372,6 +373,19 @@ templ ConfigurePage(data ConfigurePageData) {
 						</label>
 					</div>
 
+					<div
+						id="p2p-privacy-notice"
+						class={ "p2p-notice", templ.KV("is-hidden", len(data.Providers) > 0 && !data.P2PFallback) }
+						role="note"
+					>
+						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+							<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"></path>
+							<line x1="12" y1="9" x2="12" y2="13"></line>
+							<line x1="12" y1="17" x2="12.01" y2="17"></line>
+						</svg>
+						<p><strong>P2P Privacy Notice:</strong> Direct P2P torrenting exposes your IP address to peers in the swarm. Use a VPN, or pick a debrid provider / Pixeldrain direct HTTPS for private streaming.</p>
+					</div>
+
 					<fieldset class="seed-fieldset">
 						<legend class="seed-legend">Pixeldrain Streams</legend>
 						<div class="segmented" role="radiogroup" aria-label="Pixeldrain Streams">
@@ -470,5 +484,60 @@ templ ConfigurePage(data ConfigurePageData) {
 				@ErrorBanner(ErrorBannerData{Message: data.ErrorMessage})
 			}
 		</div>
+
+		<section class="card faq-card" aria-labelledby="faq-heading">
+			<h2 id="faq-heading" class="section-title faq-heading">
+				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<circle cx="12" cy="12" r="10"></circle>
+					<path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
+					<line x1="12" y1="17" x2="12.01" y2="17"></line>
+				</svg>
+				Frequently Asked Questions
+			</h2>
+			<div class="faq-list">
+				<details class="faq-item">
+					<summary class="faq-question">Which catalog edit should I choose?</summary>
+					<div class="faq-answer">
+						<p>Start with <strong>One Pace</strong> — it is the flagship manga-faithful cut and automatically fills unfinished arc gaps with <strong>One Piece Kai</strong>. You can also filter by <em>Alternative Edits</em> in your catalog to watch <strong>Muhn Pace</strong> (dub-focused pacing), <strong>Onigashima Paced</strong>, or <strong>Shaved Egghead &amp; Kuma Cut</strong>.</p>
+					</div>
+				</details>
+				<details class="faq-item">
+					<summary class="faq-question">Do I need a debrid account?</summary>
+					<div class="faq-answer">
+						<p>No. Leave Debrid Providers empty to stream free <strong>Pixeldrain (<code>[PD]</code>)</strong> direct HTTPS links (where available) or direct <strong>P2P</strong> torrents. Adding a debrid provider unlocks instant cached HTTPS streaming without exposing your IP address.</p>
+					</div>
+				</details>
+				<details class="faq-item">
+					<summary class="faq-question">How do Extended Cuts work?</summary>
+					<div class="faq-answer">
+						<p>Episodes with both a <code>regular</code> and an <code>extended</code> cut surface both variants as separate streams so you can pick strict manga pacing or the extended edition, each with its own binge group for seamless autoplay.</p>
+					</div>
+				</details>
+				<details class="faq-item">
+					<summary class="faq-question">Is my API key safe?</summary>
+					<div class="faq-answer">
+						<p>Yes. This addon runs with zero database, zero logs containing secrets, and zero referral links. When <code>CONFIG_SECRET</code> is enabled, your provider keys are sealed inside an <strong>AES-256-GCM</strong> encrypted <code>v2e.</code> URL token (and optionally HMAC-signed when <code>ADDON_PASSWORD</code> is set).</p>
+					</div>
+				</details>
+				<details class="faq-item">
+					<summary class="faq-question">Does P2P work on iOS?</summary>
+					<div class="faq-answer">
+						<p>No — iOS and tvOS apps cannot run a local torrent client for P2P playback. On Apple devices, configure a debrid provider or rely on <strong>Pixeldrain (<code>[PD]</code>)</strong> direct HTTPS streams.</p>
+					</div>
+				</details>
+				<details class="faq-item">
+					<summary class="faq-question">What do the status videos mean?</summary>
+					<div class="faq-answer">
+						<p>If playback cannot start right away, the addon plays a short embedded status clip instead of failing silently: <code>caching.mp4</code> (debrid is still downloading — retry in a moment), <code>auth_error.mp4</code> (invalid or expired key), <code>quota_exceeded.mp4</code> (account limit reached), <code>rate_limited.mp4</code> (provider rate limit), <code>uncached_disabled.mp4</code> (torrent uncached with Allow Uncached off), <code>not_found.mp4</code> (episode or file missing), and <code>provider_error.mp4</code> (upstream provider error).</p>
+					</div>
+				</details>
+				<details class="faq-item">
+					<summary class="faq-question">Does the catalog update automatically?</summary>
+					<div class="faq-answer">
+						<p>Yes. New episodes and Extended Cuts are picked up from the release-ahead RSS feed and pushed to running servers via <strong>ETag</strong> and <strong>SHA-256</strong> verified remote sync — no need to reinstall your addon link.</p>
+					</div>
+				</details>
+			</div>
+		</section>
 	}
 }

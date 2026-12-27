@@ -9,7 +9,7 @@
 
   # One Pace Debrid
 
-  Watch One Pace and One Piece Kai in Stremio and Nuvio, with TorBox, Pixeldrain, or direct P2P.
+  Watch One Pace, One Piece Kai, and community pacing edits in Stremio and Nuvio — with TorBox, Real-Debrid, AllDebrid, Premiumize, Debrid-Link, Pixeldrain, or direct P2P.
 
   <p align="center">
     <a href="https://github.com/vasujain275/onepace-debrid/releases/latest"><img src="https://img.shields.io/github/v/release/vasujain275/onepace-debrid?style=flat-square&color=EAB308&label=release" alt="Latest release" /></a>
@@ -39,7 +39,7 @@ A heartfelt thank you to the creators and volunteers who kept this project alive
 - **Aug 2023 — roshank231** added One Piece Kai support in [optest](https://github.com/roshank231/optest).
 - **Oct 2023–Sep 2025 — au2001 & trulow** maintained and automated [onepace-stremio](https://github.com/au2001/onepace-stremio), added the Matrix community, and restored data with Google Sheets.
 - **Apr 2026 — vasujain275** forked it into [onepace-stremio-debrid](https://github.com/vasujain275/onepace-stremio-debrid) for TorBox playback.
-- **Dec 2026 — vasujain275** rewrote it in Go as **One Pace Debrid** — fast, tiny, stateless, with RSS metadata and extended cuts.
+- **Dec 2026 — vasujain275** rewrote it in Go as **One Pace Debrid** — fast, tiny, stateless, with multi-debrid priority stacking, multi-edit catalogs, RSS release-ahead metadata, extended cuts, and hardened subtitles.
 
 Made possible by [One Pace](https://onepace.net), One Piece Kai, [Stremio](https://www.stremio.com), [Nuvio](https://nuvio.tv), and the [#onepace:garnier.dev](https://matrix.to/#/#onepace:garnier.dev) Matrix room — with a big thanks to [Cloudflare Pages](https://www.cloudflare.com) for fast edge sync, [Pixeldrain](https://pixeldrain.com) for direct streams, and [TVMaze](https://www.tvmaze.com) for episode stills.
 
@@ -49,10 +49,12 @@ Made possible by [One Pace](https://onepace.net), One Piece Kai, [Stremio](https
 
 Head over to **[onepace.191227.xyz/configure](https://onepace.191227.xyz/configure)** to get set up in under a minute.
 
-It is free to use with no account required, and nothing is saved on the server. Bring your own TorBox API key for instant debrid streaming, or skip it to watch via Pixeldrain direct streams or P2P.
+It is free to use with no account required, and nothing is saved on the server. Bring one or more debrid API keys (**TorBox**, **Real-Debrid**, **AllDebrid**, **Premiumize**, or **Debrid-Link**) stacked in your preferred priority order, or skip keys to watch via **Pixeldrain** direct HTTPS streams (`Always` / `Fallback Only` / `Off`) or direct **P2P**.
 
-- **Stremio:** Click **1-Click Install in Stremio** on your generated card.
-- **Nuvio:** Copy the generated addon link and paste it into Nuvio.
+- **Multi-Edit Catalogs:** Includes **One Pace** (auto gap-filled with **One Piece Kai**), Specials & Cover Stories, plus **Alternative Edits** (**Muhn Pace**, **Onigashima Paced**, and **Shaved Egghead & Kuma Cut**) filterable by genre.
+- **Stremio & Stremio Web:** Click **1-Click Install in Stremio** or **Install in Stremio Web** on your generated card.
+- **Nuvio:** Copy the generated HTTPS manifest URL and paste it into Nuvio.
+- **Privacy & Playback Diagnostics:** Built-in P2P VPN/IP privacy notice, AES-256-GCM encrypted `v2e.` install URLs, 7 embedded status video clips for clear playback diagnostics, and clean SRT/WebVTT subtitles (including RTL BiDi normalization).
 
 <p align="center">
   <a href="https://www.cloudflare.com"><img src="docs/assets/logos/cloudflare-logo.svg" alt="Cloudflare Pages" height="28" align="middle" /></a>

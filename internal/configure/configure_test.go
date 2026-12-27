@@ -576,6 +576,7 @@ func TestUIAssetsAndTraversal(t *testing.T) {
 	}{
 		{path: "/ui/styles.css", wantMIME: "text/css"},
 		{path: "/ui/htmx.min.js", wantMIME: "javascript"},
+		{path: "/ui/app.js", wantMIME: "javascript"},
 	}
 
 	for _, tc := range assets {
@@ -595,6 +596,9 @@ func TestUIAssetsAndTraversal(t *testing.T) {
 			}
 			if cc := rec.Header().Get("Cache-Control"); cc != "public, max-age=3600" {
 				t.Fatalf("Cache-Control = %q, want public, max-age=3600", cc)
+			}
+			if xcto := rec.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+				t.Fatalf("X-Content-Type-Options = %q, want nosniff", xcto)
 			}
 		})
 	}
@@ -659,6 +663,210 @@ func TestVersionBadgeFormatting(t *testing.T) {
 	if strings.Contains(body, "vv0.3.1") {
 		t.Fatalf("unexpected double-v badge vv0.3.1 in body")
 	}
+}
+
+func TestSecurityHeadersZeroInlineScriptAndOnboardingUI(t *testing.T) {
+	const wantCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+
+	h, codec := newTestHandler(t, newTestSecret(t), "", &fakeDebrid{}, nil)
+	r := newTestRouter(t, h)
+
+	checkHeaders := func(t *testing.T, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if got := rec.Header().Get("Content-Security-Policy"); got != wantCSP {
+			t.Fatalf("Content-Security-Policy = %q, want %q", got, wantCSP)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+		}
+		if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+			t.Fatalf("X-Frame-Options = %q, want DENY", got)
+		}
+	}
+
+	t.Run("GET /configure strict CSP, zero inline JS/CSS, FAQ, P2P notice", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/configure", nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		checkHeaders(t, rec)
+
+		body := rec.Body.String()
+		if strings.Contains(body, "<script>") {
+			t.Fatalf("found inline <script> tag in /configure HTML")
+		}
+		if strings.Contains(body, "style=") {
+			t.Fatalf("found inline style= attribute in /configure HTML")
+		}
+		for _, want := range []string{
+			`<script src="/ui/htmx.min.js" defer></script>`,
+			`<script src="/ui/app.js" defer></script>`,
+			`"allowEval":false`,
+			`"includeIndicatorStyles":false`,
+			`id="p2p-privacy-notice"`,
+			`P2P Privacy Notice`,
+			`Frequently Asked Questions`,
+			`Which catalog edit should I choose?`,
+			`Do I need a debrid account?`,
+			`How do Extended Cuts work?`,
+			`Is my API key safe?`,
+			`Does P2P work on iOS?`,
+			`What do the status videos mean?`,
+			`Does the catalog update automatically?`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("/configure body missing %q", want)
+			}
+		}
+		if strings.Contains(body, `class="p2p-notice is-hidden"`) {
+			t.Fatalf("expected P2P notice visible by default when P2PFallback is enabled")
+		}
+	})
+
+	t.Run("GET /c/{token}/configure hides P2P notice when providers set and P2PFallback false", func(t *testing.T) {
+		tok, err := codec.Encode(security.UserConfig{
+			Version: 2,
+			Providers: []security.ProviderConfig{
+				{Provider: debrid.ProviderTorBox, APIKey: "tb_hide_p2p_1234"},
+			},
+			P2PFallback: false,
+			Seed:        security.SeedAuto,
+		})
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/c/"+tok+"/configure", nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		checkHeaders(t, rec)
+
+		body := rec.Body.String()
+		if strings.Contains(body, "<script>") {
+			t.Fatalf("found inline <script> tag in edit configure HTML")
+		}
+		if !strings.Contains(body, `class="p2p-notice is-hidden"`) {
+			t.Fatalf("expected P2P notice to have is-hidden class when providers exist and P2PFallback is false")
+		}
+	})
+
+	t.Run("POST /api/configure/generate includes StremioWebURL and security headers", func(t *testing.T) {
+		rec := postForm(r, "/api/configure/generate", url.Values{})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		checkHeaders(t, rec)
+
+		body := rec.Body.String()
+		token := extractToken(t, body)
+		manifestURL := "https://onepace.example.com/c/" + token + "/manifest.json"
+		wantWebHref := "https://web.stremio.com/#/addons?addon=" + url.QueryEscape(manifestURL)
+		if !strings.Contains(body, wantWebHref) {
+			t.Fatalf("install card missing StremioWebURL %q in body: %s", wantWebHref, body)
+		}
+		if !strings.Contains(body, `target="_blank" rel="noopener noreferrer"`) {
+			t.Fatalf("install card missing rel=noopener noreferrer on Stremio Web link: %s", body)
+		}
+	})
+}
+
+func TestVerifySavedKeyInEditMode(t *testing.T) {
+	const rawTB = "tb_saved_secret_9876"
+	const rawRD = "rd_saved_secret_4321"
+
+	tb := &fakeDebrid{name: debrid.ProviderTorBox, code: "TB"}
+	rd := &fakeDebrid{name: debrid.ProviderRealDebrid, code: "RD"}
+	reg := debrid.NewRegistry(tb, rd)
+	h, codec := newTestHandlerWithRegistry(t, newTestSecret(t), "pw", reg, nil)
+	r := newTestRouter(t, h)
+
+	token, err := codec.Encode(security.UserConfig{
+		Version: 2,
+		Providers: []security.ProviderConfig{
+			{Provider: debrid.ProviderTorBox, APIKey: rawTB},
+			{Provider: debrid.ProviderRealDebrid, APIKey: rawRD},
+		},
+		Seed: security.SeedAuto,
+	})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+
+	t.Run("verifies saved provider key via keep_existing_<provider> without leaking key", func(t *testing.T) {
+		rec := postForm(r, "/api/configure/verify", url.Values{
+			"provider":                 {debrid.ProviderRealDebrid},
+			"key_realdebrid":           {""},
+			"keep_existing_realdebrid": {"on"},
+			"existing_token":           {token},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if rd.lastKey != rawRD {
+			t.Fatalf("provider received key %q, want %q", rd.lastKey, rawRD)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "Real-Debrid API key verified!") {
+			t.Fatalf("unexpected verify response: %s", body)
+		}
+		if strings.Contains(body, rawRD) || strings.Contains(body, rawTB) {
+			t.Fatalf("raw key leaked in verify response: %s", body)
+		}
+	})
+
+	t.Run("verifies saved torbox key via legacy keep_existing_key", func(t *testing.T) {
+		rec := postForm(r, "/api/configure/verify", url.Values{
+			"provider":          {debrid.ProviderTorBox},
+			"torbox_key":        {""},
+			"keep_existing_key": {"on"},
+			"existing_token":    {token},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if tb.lastKey != rawTB {
+			t.Fatalf("torbox received key %q, want %q", tb.lastKey, rawTB)
+		}
+		if strings.Contains(rec.Body.String(), rawTB) {
+			t.Fatalf("raw key leaked in verify response")
+		}
+	})
+
+	t.Run("unchecked keep_existing does not verify saved key", func(t *testing.T) {
+		rd.lastKey = ""
+		rec := postForm(r, "/api/configure/verify", url.Values{
+			"provider":       {debrid.ProviderRealDebrid},
+			"key_realdebrid": {""},
+			"existing_token": {token},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if rd.lastKey != "" {
+			t.Fatalf("expected provider not to be called when keep_existing is unchecked, got %q", rd.lastKey)
+		}
+		if !strings.Contains(rec.Body.String(), "Enter a Real-Debrid API key first.") {
+			t.Fatalf("unexpected response: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("tampered existing_token returns 403", func(t *testing.T) {
+		rec := postForm(r, "/api/configure/verify", url.Values{
+			"provider":                 {debrid.ProviderRealDebrid},
+			"keep_existing_realdebrid": {"on"},
+			"existing_token":           {"v2e.tampered.sig"},
+		})
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rec.Code)
+		}
+	})
 }
 
 func extractToken(t *testing.T, body string) string {

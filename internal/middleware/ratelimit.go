@@ -11,6 +11,7 @@ import (
 const (
 	bucketIdleTTL   = 5 * time.Minute
 	cleanupInterval = time.Minute
+	maxBuckets      = 10000
 )
 
 // ClientIP extracts the caller IP, honoring proxy headers only when trustProxy is true.
@@ -48,6 +49,7 @@ type RateLimiter struct {
 	rpm        int
 	rate       float64
 	capacity   float64
+	maxBuckets int
 	trustProxy bool
 
 	mu       sync.Mutex
@@ -60,6 +62,7 @@ type RateLimiter struct {
 func NewRateLimiter(rpm int, trustProxy bool) *RateLimiter {
 	rl := &RateLimiter{
 		rpm:        rpm,
+		maxBuckets: maxBuckets,
 		trustProxy: trustProxy,
 		stopCh:     make(chan struct{}),
 	}
@@ -103,6 +106,39 @@ func (rl *RateLimiter) cleanup(now time.Time) {
 	}
 }
 
+func (rl *RateLimiter) evictIfFull(now time.Time) {
+	limit := rl.maxBuckets
+	if limit <= 0 {
+		limit = maxBuckets
+	}
+	if len(rl.buckets) < limit {
+		return
+	}
+	// Evict expired buckets first.
+	for ip, b := range rl.buckets {
+		if now.Sub(b.last) > bucketIdleTTL {
+			delete(rl.buckets, ip)
+		}
+	}
+	// If still at capacity, evict the oldest last-seen entry.
+	for len(rl.buckets) >= limit {
+		var oldestIP string
+		var oldestTime time.Time
+		found := false
+		for ip, b := range rl.buckets {
+			if !found || b.last.Before(oldestTime) {
+				oldestIP = ip
+				oldestTime = b.last
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
+		delete(rl.buckets, oldestIP)
+	}
+}
+
 func (rl *RateLimiter) allow(ip string, now time.Time) bool {
 	if rl.rpm <= 0 {
 		return true
@@ -112,6 +148,7 @@ func (rl *RateLimiter) allow(ip string, now time.Time) bool {
 
 	b, ok := rl.buckets[ip]
 	if !ok {
+		rl.evictIfFull(now)
 		rl.buckets[ip] = &bucket{
 			tokens: rl.capacity - 1,
 			last:   now,
@@ -137,6 +174,12 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !rl.allow(ClientIP(r, rl.trustProxy), time.Now()) {
 			w.Header().Set("Retry-After", "60")
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("HX-Request")), "true") {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`<div class="error-banner" role="alert">Too many requests. Please wait a moment and try again.</div>`))
+				return
+			}
 			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 			return
 		}

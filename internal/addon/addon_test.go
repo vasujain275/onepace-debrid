@@ -1489,8 +1489,42 @@ func TestAdminReloadAndAssets(t *testing.T) {
 	t.Run("healthz, static, status video assets", func(t *testing.T) {
 		e := newTestEnv(t, "", "", "", false, 60)
 
+		// Unloaded store must return 503 unavailable.
+		emptyStore := catalog.NewStore()
+		emptyHandler := &addon.Handler{
+			Service: &addon.Service{
+				Store:   emptyStore,
+				Debrid:  e.reg,
+				Cache:   e.cache,
+				Codec:   e.codec,
+				Logger:  logging.New("error", "json", io.Discard),
+				Version: "1.0.0",
+			},
+			DataDir: e.dataDir,
+		}
+		emptyRouter := chi.NewRouter()
+		emptyHandler.Mount(emptyRouter)
+
+		rrUnloaded := doReq(emptyRouter, http.MethodGet, "/healthz", nil)
+		if rrUnloaded.Code != http.StatusServiceUnavailable {
+			t.Fatalf("unloaded healthz status = %d, want 503 (%s)", rrUnloaded.Code, rrUnloaded.Body.String())
+		}
+		if !strings.Contains(rrUnloaded.Body.String(), `"status":"unavailable"`) {
+			t.Fatalf("unloaded healthz body = %s, want status:unavailable", rrUnloaded.Body.String())
+		}
+
+		// Nil store must also return 503 unavailable.
+		emptyHandler.Service.Store = nil
+		rrNil := doReq(emptyRouter, http.MethodGet, "/healthz", nil)
+		if rrNil.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil store healthz status = %d, want 503 (%s)", rrNil.Code, rrNil.Body.String())
+		}
+		if !strings.Contains(rrNil.Body.String(), `"status":"unavailable"`) {
+			t.Fatalf("nil store healthz body = %s, want status:unavailable", rrNil.Body.String())
+		}
+
 		rr := doReq(e.router, http.MethodGet, "/healthz", nil)
-		if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"episodes":2`) {
+		if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"episodes":2`) || !strings.Contains(rr.Body.String(), `"status":"ok"`) {
 			t.Fatalf("healthz = %d %s", rr.Code, rr.Body.String())
 		}
 
@@ -1510,6 +1544,30 @@ func TestAdminReloadAndAssets(t *testing.T) {
 		rr = doReq(e.router, http.MethodGet, "/static/../data/index.json", nil)
 		if rr.Code != http.StatusNotFound {
 			t.Fatalf("traversal status = %d, want 404", rr.Code)
+		}
+
+		// Symlink escaping static/ must be rejected with 404.
+		outsideFile := filepath.Join(e.dataDir, "secret.txt")
+		if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o644); err != nil {
+			t.Fatalf("write outside file: %v", err)
+		}
+		escapeLink := filepath.Join(e.dataDir, "static", "escape.txt")
+		if err := os.Symlink(outsideFile, escapeLink); err != nil {
+			t.Fatalf("symlink escape: %v", err)
+		}
+		rrEscape := doReq(e.router, http.MethodGet, "/static/escape.txt", nil)
+		if rrEscape.Code != http.StatusNotFound {
+			t.Fatalf("symlink escape status = %d, want 404 (body=%q)", rrEscape.Code, rrEscape.Body.String())
+		}
+
+		// Symlink staying strictly inside static/ is permitted.
+		insideLink := filepath.Join(e.dataDir, "static", "ep1_alias.srt")
+		if err := os.Symlink(filepath.Join(e.dataDir, "static", "subs", "ep1.srt"), insideLink); err != nil {
+			t.Fatalf("symlink inside: %v", err)
+		}
+		rrInside := doReq(e.router, http.MethodGet, "/static/ep1_alias.srt", nil)
+		if rrInside.Code != http.StatusOK {
+			t.Fatalf("inside symlink status = %d, want 200", rrInside.Code)
 		}
 
 		for _, name := range assets.StatusVideoNames() {

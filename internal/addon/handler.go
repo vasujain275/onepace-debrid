@@ -133,10 +133,26 @@ func (h *Handler) keylessAuthMiddleware(next http.Handler) http.Handler {
 }
 
 func (h *Handler) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	episodes, loadedAt := h.Service.Store.Stats()
+	var (
+		loaded   bool
+		episodes int
+		loadedAt time.Time
+	)
+	if h.Service != nil && h.Service.Store != nil {
+		loaded = h.Service.Store.Loaded()
+		episodes, loadedAt = h.Service.Store.Stats()
+	}
 	loadedAtStr := ""
 	if !loadedAt.IsZero() {
 		loadedAtStr = loadedAt.UTC().Format(time.RFC3339)
+	}
+	if !loaded || episodes == 0 {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"status":   "unavailable",
+			"episodes": episodes,
+			"loadedAt": loadedAtStr,
+		})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":   "ok",
@@ -334,7 +350,23 @@ func (h *Handler) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	f, err := os.Open(absFull)
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	realFull, err := filepath.EvalSymlinks(absFull)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	relReal, err := filepath.Rel(realRoot, realFull)
+	if err != nil || relReal == "." || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) || filepath.IsAbs(relReal) {
+		http.NotFound(w, r)
+		return
+	}
+
+	f, err := os.Open(realFull)
 	if err != nil {
 		http.NotFound(w, r)
 		return

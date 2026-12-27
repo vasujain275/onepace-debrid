@@ -31,10 +31,15 @@ type Handler struct {
 // Mount registers root redirect, embedded UI assets, configure pages, and API routes on r.
 func (h *Handler) Mount(r chi.Router) {
 	r.Get("/", h.handleRoot)
-	r.Get("/ui/*", h.handleUI)
+
+	r.Group(func(r chi.Router) {
+		r.Use(middleware.SecurityHeaders)
+		r.Get("/ui/*", h.handleUI)
+	})
 
 	r.Group(func(r chi.Router) {
 		r.Use(middleware.NoStoreNoReferrer)
+		r.Use(middleware.SecurityHeaders)
 		r.Get("/configure", h.handleConfigurePage)
 		r.Get("/c/{token}/configure", h.handleEditConfigurePage)
 
@@ -235,6 +240,34 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 				apiKey = k
 			} else {
 				apiKey = r.FormValue("torbox_key")
+			}
+		}
+	}
+
+	if strings.TrimSpace(apiKey) == "" {
+		existingToken := strings.TrimSpace(r.FormValue("existing_token"))
+		keep := parseBool(r.FormValue("keep_existing_" + providerID))
+		if !keep && providerID == debrid.ProviderTorBox {
+			keep = parseBool(r.FormValue("keep_existing_key"))
+		}
+		if existingToken != "" && keep {
+			if h.Service.Codec == nil {
+				renderComponent(w, r, http.StatusInternalServerError, templates.VerifyBadge(templates.VerifyBadgeData{
+					OK:      false,
+					Message: "Verification service is unavailable.",
+				}))
+				return
+			}
+			cfg, err := h.Service.Codec.Decode(existingToken)
+			if err != nil {
+				renderComponent(w, r, http.StatusForbidden, templates.VerifyBadge(templates.VerifyBadgeData{
+					OK:      false,
+					Message: "Existing configuration link is invalid or unauthorized.",
+				}))
+				return
+			}
+			if saved, ok := cfg.ProviderKey(providerID); ok {
+				apiKey = saved
 			}
 		}
 	}

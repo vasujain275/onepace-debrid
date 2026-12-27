@@ -292,3 +292,154 @@ func TestRateLimiterConcurrent(t *testing.T) {
 		t.Fatalf("concurrent allowed = %d, want 10", got)
 	}
 }
+
+func TestSecurityHeaders(t *testing.T) {
+	called := false
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/configure", nil)
+
+	SecurityHeaders(next).ServeHTTP(rec, req)
+
+	if !called {
+		t.Fatal("next handler was not called")
+	}
+	if got := rec.Header().Get("Content-Security-Policy"); got != configureCSP {
+		t.Errorf("Content-Security-Policy = %q, want %q", got, configureCSP)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Errorf("X-Frame-Options = %q, want DENY", got)
+	}
+}
+
+func TestRateLimiterHTMXVsPlain429(t *testing.T) {
+	rl := NewRateLimiter(1, false)
+	defer rl.Stop()
+
+	h := rl.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Exhaust IP 1 and verify HTMX 429 returns styled HTML fragment.
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/configure/verify", nil)
+	reqOK.RemoteAddr = "203.0.113.10:1000"
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("first req status = %d, want 200", recOK.Code)
+	}
+
+	reqHTMX := httptest.NewRequest(http.MethodPost, "/api/configure/verify", nil)
+	reqHTMX.RemoteAddr = "203.0.113.10:1000"
+	reqHTMX.Header.Set("HX-Request", "true")
+	recHTMX := httptest.NewRecorder()
+	h.ServeHTTP(recHTMX, reqHTMX)
+	if recHTMX.Code != http.StatusTooManyRequests {
+		t.Fatalf("HTMX 429 status = %d, want 429", recHTMX.Code)
+	}
+	if got := recHTMX.Header().Get("Retry-After"); got != "60" {
+		t.Errorf("Retry-After = %q, want 60", got)
+	}
+	if ct := recHTMX.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("HTMX 429 Content-Type = %q, want text/html", ct)
+	}
+	wantHTML := `<div class="error-banner" role="alert">Too many requests. Please wait a moment and try again.</div>`
+	if strings.TrimSpace(recHTMX.Body.String()) != wantHTML {
+		t.Errorf("HTMX 429 body = %q, want %q", recHTMX.Body.String(), wantHTML)
+	}
+
+	// Non-HTMX 429 stays plain text.
+	reqPlain := httptest.NewRequest(http.MethodGet, "/c/tok/play/RO_1", nil)
+	reqPlain.RemoteAddr = "203.0.113.10:1000"
+	recPlain := httptest.NewRecorder()
+	h.ServeHTTP(recPlain, reqPlain)
+	if recPlain.Code != http.StatusTooManyRequests {
+		t.Fatalf("plain 429 status = %d, want 429", recPlain.Code)
+	}
+	if ct := recPlain.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Errorf("plain 429 Content-Type = %q, want text/plain", ct)
+	}
+	if !strings.Contains(recPlain.Body.String(), "rate limit exceeded") {
+		t.Errorf("plain 429 body = %q, want rate limit exceeded", recPlain.Body.String())
+	}
+}
+
+func TestRateLimiterBoundedEviction(t *testing.T) {
+	t.Run("evicts expired first then oldest lastSeen at small cap", func(t *testing.T) {
+		rl := NewRateLimiter(5, false)
+		defer rl.Stop()
+		rl.maxBuckets = 3
+
+		t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		rl.allow("ip-expired", t0)
+		rl.allow("ip-older", t0.Add(bucketIdleTTL))
+		rl.allow("ip-newer", t0.Add(bucketIdleTTL+10*time.Second))
+
+		// At t0 + bucketIdleTTL + 20s, "ip-expired" is > 5m old and must be evicted first.
+		t1 := t0.Add(bucketIdleTTL + 20*time.Second)
+		rl.allow("ip-fresh-1", t1)
+
+		rl.mu.Lock()
+		_, hasExpired := rl.buckets["ip-expired"]
+		_, hasOlder := rl.buckets["ip-older"]
+		_, hasNewer := rl.buckets["ip-newer"]
+		_, hasFresh1 := rl.buckets["ip-fresh-1"]
+		n := len(rl.buckets)
+		rl.mu.Unlock()
+
+		if n != 3 {
+			t.Fatalf("buckets len = %d, want 3", n)
+		}
+		if hasExpired {
+			t.Fatal("expected expired bucket to be evicted first")
+		}
+		if !hasOlder || !hasNewer || !hasFresh1 {
+			t.Fatalf("unexpected eviction: older=%v newer=%v fresh1=%v", hasOlder, hasNewer, hasFresh1)
+		}
+
+		// Now none are expired; adding another IP must evict the oldest ("ip-older").
+		rl.allow("ip-fresh-2", t1.Add(time.Second))
+
+		rl.mu.Lock()
+		_, hasOlderAfter := rl.buckets["ip-older"]
+		_, hasNewerAfter := rl.buckets["ip-newer"]
+		_, hasFresh1After := rl.buckets["ip-fresh-1"]
+		_, hasFresh2After := rl.buckets["ip-fresh-2"]
+		nAfter := len(rl.buckets)
+		rl.mu.Unlock()
+
+		if nAfter != 3 {
+			t.Fatalf("buckets len = %d, want 3", nAfter)
+		}
+		if hasOlderAfter {
+			t.Fatal("expected oldest bucket ip-older to be evicted when none expired")
+		}
+		if !hasNewerAfter || !hasFresh1After || !hasFresh2After {
+			t.Fatalf("unexpected eviction state: newer=%v fresh1=%v fresh2=%v", hasNewerAfter, hasFresh1After, hasFresh2After)
+		}
+	})
+
+	t.Run("default cap enforces maxBuckets 10000", func(t *testing.T) {
+		rl := NewRateLimiter(5, false)
+		defer rl.Stop()
+
+		t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		for i := range maxBuckets + 50 {
+			ip := "10.0." + string(rune('0'+(i/1000)%10)) + "." + string(rune('0'+(i/100)%10)) + string(rune('0'+(i/10)%10)) + string(rune('0'+i%10))
+			rl.allow(ip, t0.Add(time.Duration(i)*time.Millisecond))
+		}
+
+		rl.mu.Lock()
+		n := len(rl.buckets)
+		rl.mu.Unlock()
+		if n != maxBuckets {
+			t.Fatalf("buckets len = %d, want %d", n, maxBuckets)
+		}
+	})
+}

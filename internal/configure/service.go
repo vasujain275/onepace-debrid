@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/vasujain275/onepace-debrid/internal/configure/templates"
@@ -180,12 +181,13 @@ func (s *Service) Generate(req GenerateRequest, baseURL string) (templates.Insta
 	manifestURL := base + "/c/" + token + "/manifest.json"
 
 	return templates.InstallCardData{
-		StremioURL:   toStremioURL(manifestURL),
-		ManifestURL:  manifestURL,
-		EditURL:      "/c/" + token + "/configure",
-		Encrypted:    s.Codec.Encrypted(),
-		PasswordUsed: s.Codec.PasswordRequired(),
-		ModeLabel:    modeLabel(cfg),
+		StremioURL:    toStremioURL(manifestURL),
+		StremioWebURL: "https://web.stremio.com/#/addons?addon=" + url.QueryEscape(manifestURL),
+		ManifestURL:   manifestURL,
+		EditURL:       "/c/" + token + "/configure",
+		Encrypted:     s.Codec.Encrypted(),
+		PasswordUsed:  s.Codec.PasswordRequired(),
+		ModeLabel:     modeLabel(cfg),
 	}, http.StatusOK, nil
 }
 

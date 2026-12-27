@@ -1528,6 +1528,141 @@ body {
   font-family: var(--font-sans);
 }
 
+.is-hidden {
+  display: none;
+}
+
+/* Install actions (Stremio app + Stremio Web) */
+.install-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.btn-install-web {
+  width: 100%;
+  min-height: 44px;
+  font-size: 0.94rem;
+}
+
+/* P2P VPN/IP Privacy Notice */
+.p2p-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.65rem;
+  padding: 0.78rem 0.92rem;
+  border-radius: var(--radius-sm);
+  background: rgba(234, 179, 8, 0.08);
+  border: 1px solid rgba(234, 179, 8, 0.36);
+  color: var(--text-parchment);
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+
+.p2p-notice.is-hidden {
+  display: none;
+}
+
+.p2p-notice svg {
+  width: 18px;
+  height: 18px;
+  color: var(--gold);
+  flex-shrink: 0;
+  margin-top: 0.1rem;
+}
+
+.p2p-notice p {
+  margin: 0;
+}
+
+/* Compact FAQ Accordion */
+.faq-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.95rem;
+}
+
+.faq-heading {
+  font-size: 1.08rem;
+}
+
+.faq-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.faq-item {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  transition: border-color 0.16s ease;
+}
+
+.faq-item:hover,
+.faq-item[open] {
+  border-color: var(--brass-border);
+}
+
+.faq-question {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.82rem 0.95rem;
+  font-size: 0.93rem;
+  font-weight: 600;
+  color: var(--text-parchment);
+  cursor: pointer;
+  user-select: none;
+}
+
+.faq-question::-webkit-details-marker {
+  display: none;
+}
+
+.faq-question::after {
+  content: "+";
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--gold);
+  line-height: 1;
+  transition: transform 0.16s ease;
+}
+
+.faq-item[open] .faq-question::after {
+  content: "−";
+}
+
+.faq-question:hover {
+  color: var(--gold-hover);
+}
+
+.faq-answer {
+  padding: 0 0.95rem 0.88rem;
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  border-top: 1px solid rgba(242, 230, 201, 0.08);
+}
+
+.faq-answer p {
+  margin: 0.72rem 0 0;
+}
+
+.faq-answer code {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  padding: 0.08rem 0.32rem;
+  border-radius: 4px;
+  background: rgba(242, 230, 201, 0.07);
+  color: var(--text-parchment);
+}
+
 /* Respect reduced-motion preference */
 @media (prefers-reduced-motion: reduce) {
   html {
