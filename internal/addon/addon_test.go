@@ -1406,7 +1406,12 @@ func TestPlayErrorMappingAndNegotiation(t *testing.T) {
 			"video/mp4, */*;q=0.5",
 			"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 			"text/html, application/json;q=0.8",
+			"text/html,application/json;q=0.5",
 			"application/json;q=0",
+			"application/json;q=invalid",
+			"application/json;q=2.0",
+			"application/json;q=-0.5",
+			"application/json;q=NaN",
 		} {
 			rr := doReq(e.router, http.MethodGet, "/c/"+tok+"/play/onepace:1:1?variant=regular", map[string]string{
 				"Accept": accept,
@@ -1414,6 +1419,14 @@ func TestPlayErrorMappingAndNegotiation(t *testing.T) {
 			if rr.Code != http.StatusFound || rr.Header().Get("Location") != "/assets/auth_error.mp4" {
 				t.Fatalf("Accept=%q -> status=%d loc=%q, want 302 /assets/auth_error.mp4", accept, rr.Code, rr.Header().Get("Location"))
 			}
+		}
+
+		// Explicit higher JSON q= still returns JSON error.
+		rrJSON := doReq(e.router, http.MethodGet, "/c/"+tok+"/play/onepace:1:1?variant=regular", map[string]string{
+			"Accept": "text/html;q=0.4, application/json;q=0.5",
+		})
+		if rrJSON.Code != http.StatusUnauthorized {
+			t.Fatalf("Accept higher JSON q status = %d, want 401", rrJSON.Code)
 		}
 	})
 

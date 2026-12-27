@@ -123,4 +123,21 @@ func TestStatusVideos(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("returned slice is isolated from embedded backing data", func(t *testing.T) {
+		first, ok := StatusVideo("caching.mp4")
+		if !ok || len(first) == 0 {
+			t.Fatalf("StatusVideo(caching.mp4) failed")
+		}
+		orig := first[0]
+		first[0] ^= 0xff
+
+		second, ok := StatusVideo(StatusCaching)
+		if !ok || len(second) == 0 {
+			t.Fatalf("StatusVideo(%q) failed", StatusCaching)
+		}
+		if second[0] != orig || CachingMP4[0] != orig {
+			t.Fatalf("mutating StatusVideo slice corrupted backing data: got second[0]=%#x CachingMP4[0]=%#x, want %#x", second[0], CachingMP4[0], orig)
+		}
+	})
 }

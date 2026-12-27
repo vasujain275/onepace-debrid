@@ -2,6 +2,7 @@ package assets
 
 import (
 	_ "embed"
+	"slices"
 	"sort"
 )
 
@@ -63,11 +64,14 @@ var statusKeyToFilename = map[string]string{
 // or status key (e.g. "auth_error") using a strict allowlist.
 func StatusVideo(name string) ([]byte, bool) {
 	if data, ok := statusVideosByFilename[name]; ok {
-		return data, true
+		return slices.Clone(data), true
 	}
 	if filename, ok := statusKeyToFilename[name]; ok {
 		data, exists := statusVideosByFilename[filename]
-		return data, exists
+		if !exists {
+			return nil, false
+		}
+		return slices.Clone(data), true
 	}
 	return nil, false
 }

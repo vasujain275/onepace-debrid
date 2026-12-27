@@ -296,6 +296,7 @@ func wantsJSONError(r *http.Request) bool {
 			continue
 		}
 		q := 1.0
+		invalidQ := false
 		if params != "" {
 			for _, param := range strings.Split(params, ";") {
 				k, v, ok := strings.Cut(param, "=")
@@ -303,13 +304,16 @@ func wantsJSONError(r *http.Request) bool {
 					continue
 				}
 				if strings.EqualFold(strings.TrimSpace(k), "q") {
-					if parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
-						q = parsed
+					parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+					if err != nil || !(parsed >= 0 && parsed <= 1) {
+						invalidQ = true
+						break
 					}
+					q = parsed
 				}
 			}
 		}
-		if q <= 0 {
+		if invalidQ || q <= 0 {
 			continue
 		}
 		switch mediaType {

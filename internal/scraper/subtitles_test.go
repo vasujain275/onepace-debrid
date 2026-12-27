@@ -611,3 +611,88 @@ func TestCleanStaleSubtitles(t *testing.T) {
 		}
 	})
 }
+
+func TestConvertEpisodePrefersNonCanceledRootError(t *testing.T) {
+	subsDir := t.TempDir()
+	staticDir := t.TempDir()
+	for _, lang := range []string{"Arabic", "English"} {
+		name := "[One Pace] Skypiea 01 [1080p] " + lang + ".ass"
+		if err := os.WriteFile(filepath.Join(subsDir, name), []byte("ass"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rootErr := errors.New("root ffmpeg failure")
+	var arabicStarted sync.WaitGroup
+	arabicStarted.Add(1)
+
+	c := &SubtitleConverter{
+		SubtitlesDir:    subsDir,
+		StaticDir:       staticDir,
+		SubtitleWorkers: 2,
+		RunFFmpeg: func(ctx context.Context, inputASS, _ string) error {
+			if strings.Contains(inputASS, "Arabic") {
+				arabicStarted.Done()
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			arabicStarted.Wait()
+			return rootErr
+		},
+	}
+
+	_, err := c.ConvertEpisode(context.Background(), "Skypiea", 1, "SK_1")
+	if !errors.Is(err, rootErr) {
+		t.Fatalf("ConvertEpisode err = %v, want %v (must not be masked by context.Canceled)", err, rootErr)
+	}
+}
+
+func TestParseTimestampMS(t *testing.T) {
+	valid := []struct {
+		in   string
+		want int64
+	}{
+		{"00:00:00,000", 0},
+		{"00:00:01,250", 1250},
+		{"01:02:03.456", 3723456},
+		{"12:59:59,999", ((12*60+59)*60+59)*1000 + 999},
+	}
+	for _, tc := range valid {
+		got, ok := parseTimestampMS(tc.in)
+		if !ok || got != tc.want {
+			t.Fatalf("parseTimestampMS(%q) = (%d, %v), want (%d, true)", tc.in, got, ok, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"00:00:01",
+		"0:00:01,000",
+		"00:0:01,000",
+		"00:00:1,000",
+		"00:00:01,00",
+		"00:00:01,0000",
+		"+1:00:01,000",
+		"+12:00:01,000",
+		"00:+1:01,000",
+		"00:+12:01,000",
+		"00:00:+1,000",
+		"00:00:+12,000",
+		"00:00:01,+12",
+		"00:00:01,+01",
+		"-1:00:01,000",
+		"00:-1:01,000",
+		"00:00:-1,000",
+		"00:00:01,-01",
+		"00:60:00,000",
+		"00:00:60,000",
+		"0a:00:01,000",
+		"00:00:01,00a",
+		"1_2:00:01,000",
+	}
+	for _, in := range invalid {
+		if got, ok := parseTimestampMS(in); ok {
+			t.Fatalf("parseTimestampMS(%q) = (%d, true), want (_, false)", in, got)
+		}
+	}
+}

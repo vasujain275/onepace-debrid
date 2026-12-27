@@ -258,10 +258,20 @@ dispatch:
 	close(jobCh)
 	wg.Wait()
 
+	var firstErr error
 	for _, convErr := range errs {
-		if convErr != nil {
+		if convErr == nil {
+			continue
+		}
+		if !errors.Is(convErr, context.Canceled) {
 			return nil, convErr
 		}
+		if firstErr == nil {
+			firstErr = convErr
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
 	}
 
 	var refs []catalog.SubtitleRef
@@ -581,18 +591,30 @@ func parseSRTTimestampLine(line string) (startMS, endMS int64, startRaw, endRaw,
 	return sMS, eMS, left, endToken, trailing, true
 }
 
+func isASCIIDigits(s string, wantLen int) bool {
+	if len(s) != wantLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseTimestampMS(ts string) (int64, bool) {
-	// Accept HH:MM:SS,mmm (or H:MM:SS,mmm / dot separator).
+	// Accept HH:MM:SS,mmm (or HH:MM:SS.mmm).
 	sep := strings.IndexAny(ts, ",.")
 	if sep < 0 {
 		return 0, false
 	}
 	msPart := ts[sep+1:]
-	if len(msPart) != 3 {
+	if !isASCIIDigits(msPart, 3) {
 		return 0, false
 	}
 	ms, err := strconv.ParseInt(msPart, 10, 64)
-	if err != nil || ms < 0 {
+	if err != nil {
 		return 0, false
 	}
 
@@ -600,10 +622,13 @@ func parseTimestampMS(ts string) (int64, bool) {
 	if len(hms) != 3 {
 		return 0, false
 	}
+	if !isASCIIDigits(hms[0], 2) || !isASCIIDigits(hms[1], 2) || !isASCIIDigits(hms[2], 2) {
+		return 0, false
+	}
 	h, err1 := strconv.ParseInt(hms[0], 10, 64)
 	m, err2 := strconv.ParseInt(hms[1], 10, 64)
 	s, err3 := strconv.ParseInt(hms[2], 10, 64)
-	if err1 != nil || err2 != nil || err3 != nil || h < 0 || m < 0 || m >= 60 || s < 0 || s >= 60 {
+	if err1 != nil || err2 != nil || err3 != nil || m >= 60 || s >= 60 {
 		return 0, false
 	}
 

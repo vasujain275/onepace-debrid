@@ -135,25 +135,48 @@
 			if (!target) return;
 			var text = target.value || target.textContent || "";
 			var label = copyBtn.querySelector("[data-copy-label]") || copyBtn;
-			var original = label.textContent;
+			if (typeof copyBtn.dataset.copyOriginal === "undefined") {
+				copyBtn.dataset.copyOriginal = label.textContent;
+			}
+			var original = copyBtn.dataset.copyOriginal;
 			var markCopied = function () {
+				if (copyBtn._copyTimer) {
+					window.clearTimeout(copyBtn._copyTimer);
+				}
 				copyBtn.classList.add("is-copied");
 				label.textContent = "Copied!";
-				window.setTimeout(function () {
+				copyBtn._copyTimer = window.setTimeout(function () {
 					copyBtn.classList.remove("is-copied");
 					label.textContent = original;
+					copyBtn._copyTimer = null;
 				}, 1800);
 			};
-			if (navigator.clipboard && navigator.clipboard.writeText) {
-				navigator.clipboard.writeText(text).then(markCopied).catch(function () {
+			var fallbackCopy = function () {
+				if (typeof target.select === "function") {
 					target.select();
-					document.execCommand("copy");
-					markCopied();
-				});
-			} else {
-				target.select();
-				document.execCommand("copy");
+					if (typeof target.setSelectionRange === "function") {
+						target.setSelectionRange(0, text.length);
+					}
+					try {
+						document.execCommand("copy");
+					} catch (_) {}
+				} else if (window.getSelection && document.createRange) {
+					var sel = window.getSelection();
+					var range = document.createRange();
+					range.selectNodeContents(target);
+					sel.removeAllRanges();
+					sel.addRange(range);
+					try {
+						document.execCommand("copy");
+					} catch (_) {}
+					sel.removeAllRanges();
+				}
 				markCopied();
+			};
+			if (navigator.clipboard && navigator.clipboard.writeText) {
+				navigator.clipboard.writeText(text).then(markCopied).catch(fallbackCopy);
+			} else {
+				fallbackCopy();
 			}
 		}
 	});
