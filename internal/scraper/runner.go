@@ -171,6 +171,8 @@ type ScrapeOptions struct {
 	WatchEnabled      bool
 	WatchURL          string
 	APIKey            string
+	SubtitleFormat    string
+	SubtitleWorkers   int
 	Logger            *slog.Logger
 	Now               func() time.Time
 
@@ -332,7 +334,16 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 	}
 	subtitles := opts.Subtitles
 	if subtitles == nil {
-		subtitles = NewSubtitleConverter(subtitlesDir, staticDir)
+		subFormat, err := ValidateSubtitleFormat(opts.SubtitleFormat)
+		if err != nil {
+			return nil, err
+		}
+		conv := NewSubtitleConverter(subtitlesDir, staticDir)
+		conv.SubtitleFormat = subFormat
+		if opts.SubtitleWorkers > 0 {
+			conv.SubtitleWorkers = opts.SubtitleWorkers
+		}
+		subtitles = conv
 	}
 
 	sheetEps, err := sheets.FetchEpisodes(ctx)

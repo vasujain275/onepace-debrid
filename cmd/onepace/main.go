@@ -78,6 +78,11 @@ func runScrape() error {
 	}
 	watchURL := env.GetString("WATCH_URL", scraper.DefaultWatchURL)
 	watchEnabled := env.GetBool("WATCH_ENABLED", true)
+	subtitleFormat, err := scraper.ValidateSubtitleFormat(env.GetString("SUBTITLE_FORMAT", "srt"))
+	if err != nil {
+		return err
+	}
+	subtitleWorkers := env.GetInt("SUBTITLE_WORKERS", 0)
 	logLevel := env.GetString("LOG_LEVEL", "info")
 	logFormat := env.GetString("LOG_FORMAT", "json")
 	logger := logging.New(logLevel, logFormat, os.Stderr)
@@ -97,6 +102,8 @@ func runScrape() error {
 		WatchEnabled:      watchEnabled,
 		WatchURL:          watchURL,
 		APIKey:            apiKey,
+		SubtitleFormat:    subtitleFormat,
+		SubtitleWorkers:   subtitleWorkers,
 		Logger:            logger,
 	}
 	if editsPath := filepath.Join("config", "edits.json"); fileExists(editsPath) {
