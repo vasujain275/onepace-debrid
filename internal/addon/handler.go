@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/vasujain275/onepace-debrid/internal/assets"
+	"github.com/vasujain275/onepace-debrid/internal/catalog"
 	"github.com/vasujain275/onepace-debrid/internal/debrid"
 	"github.com/vasujain275/onepace-debrid/internal/middleware"
 	"github.com/vasujain275/onepace-debrid/internal/security"
@@ -52,7 +53,7 @@ func (h *Handler) Mount(r chi.Router) {
 		r.Get("/manifest.json", h.handleManifest)
 		r.Get("/catalog/series/seriesCatalog.json", h.handleCatalog)
 		r.Get("/catalog/series/seriesCatalog/{extra}", h.handleCatalogExtra)
-		r.Get("/meta/series/onepace.json", h.handleMeta)
+		r.Get("/meta/series/{id}", h.handleMeta)
 		r.Get("/stream/series/{id}", h.handleStream)
 
 		r.Group(func(r chi.Router) {
@@ -68,7 +69,7 @@ func (h *Handler) Mount(r chi.Router) {
 		r.Use(h.keylessAuthMiddleware)
 		r.Get("/catalog/series/seriesCatalog.json", h.handleCatalog)
 		r.Get("/catalog/series/seriesCatalog/{extra}", h.handleCatalogExtra)
-		r.Get("/meta/series/onepace.json", h.handleMeta)
+		r.Get("/meta/series/{id}", h.handleMeta)
 		r.Get("/stream/series/{id}", h.handleStream)
 	})
 }
@@ -160,15 +161,26 @@ func (h *Handler) handleCatalog(w http.ResponseWriter, _ *http.Request) {
 
 func (h *Handler) handleCatalogExtra(w http.ResponseWriter, r *http.Request) {
 	extra := strings.TrimSuffix(chi.URLParam(r, "extra"), ".json")
-	var search string
+	var search, genre string
 	if vals, err := url.ParseQuery(extra); err == nil {
 		search = vals.Get("search")
+		genre = vals.Get("genre")
 	}
-	writeJSON(w, http.StatusOK, h.Service.Catalog(search))
+	writeJSON(w, http.StatusOK, h.Service.CatalogFiltered(search, genre))
 }
 
-func (h *Handler) handleMeta(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, h.Service.Meta())
+func (h *Handler) handleMeta(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSuffix(chi.URLParam(r, "id"), ".json")
+	if !catalog.IsValidSeriesID(id) {
+		writeError(w, http.StatusNotFound, "series not found")
+		return
+	}
+	meta, ok := h.Service.MetaByID(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "series not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, meta)
 }
 
 func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request) {

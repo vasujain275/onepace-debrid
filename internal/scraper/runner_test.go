@@ -453,7 +453,7 @@ func TestRunFullScrape(t *testing.T) {
 		t.Fatalf("OR_2 Kai Thumbnail = %q, want TVMaze fallback URL", meta.Meta.Videos[3].Thumbnail)
 	}
 
-	assertVersionManifest(t, dataDir, len(idx.Episodes), false)
+	assertVersionManifest(t, dataDir, len(idx.Episodes), true)
 }
 
 func TestRunErrorsAndGracefulDegradation(t *testing.T) {
@@ -840,4 +840,270 @@ func (c *countingFakeTorrents) Fetch(_ context.Context, infoHash string, _ ...st
 		return nil, errors.New("torrent not found: " + h)
 	}
 	return info, nil
+}
+
+func TestRunMultiEditSpecialsCoverStoriesAndKaiAlias(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "out")
+
+	arcsPath := filepath.Join(tmp, "arcs.json")
+	arcsJSON := `{
+  "Romance Dawn": "RO",
+  "Arabasta": "AL",
+  "The Adventures of Buggy's Crew": "BUGGYS_CREW",
+  "Specials": "SP"
+}
+`
+	if err := os.WriteFile(arcsPath, []byte(arcsJSON), 0o644); err != nil {
+		t.Fatalf("write arcs.json: %v", err)
+	}
+
+	const (
+		hashRO1    = "1111111111111111111111111111111111111111"
+		hashBuggy1 = "2222222222222222222222222222222222222222"
+		hashSP1    = "3333333333333333333333333333333333333333"
+		hashMuhn1  = "4444444444444444444444444444444444444444"
+		kaiHash    = "58a1e3423c46b9f49c167918602a118739ef1941"
+	)
+
+	kaiPath := filepath.Join(tmp, "kai.json")
+	kaiPayload, _ := json.Marshal(KaiDataset{
+		InfoHash: kaiHash,
+		Episodes: []KaiEpisode{
+			// Uses "Alabasta" alias instead of canonical "Arabasta".
+			{Arc: "Alabasta", Title: "Arabasta Kai 1", AnimeEpisodes: "92-95"},
+		},
+	})
+	if err := os.WriteFile(kaiPath, kaiPayload, 0o644); err != nil {
+		t.Fatalf("write kai.json: %v", err)
+	}
+
+	editsPath := filepath.Join(tmp, "edits.json")
+	editsPayload, _ := json.Marshal(EditsConfig{
+		Edits: []EditDefinition{
+			defaultOnePaceEditDefinition(),
+			{
+				ID:          "muhnpace",
+				Name:        "Muhn Pace",
+				Genre:       "Alternative Edits",
+				Description: "English dub pacing cut",
+				IDPrefix:    "MUHN",
+				Genres:      []string{"Alternative Edits", "Action"},
+				Enabled:     true,
+				Optional:    true,
+				InputFile:   "edits/muhnpace.json",
+			},
+			{
+				ID:        "onigashima",
+				Name:      "Onigashima Paced",
+				Genre:     "Alternative Edits",
+				IDPrefix:  "ONIG",
+				Enabled:   true,
+				Optional:  true,
+				InputFile: "edits/onigashima.json", // deliberately absent -> graceful skip
+			},
+		},
+	})
+	if err := os.WriteFile(editsPath, editsPayload, 0o644); err != nil {
+		t.Fatalf("write edits.json: %v", err)
+	}
+
+	specialsPath := filepath.Join(tmp, "specials.json")
+	specialsPayload, _ := json.Marshal(SpecialsConfig{
+		Specials: []SpecialEntry{
+			{ID: "SPEC_1", Episode: 1, MatchArc: "Specials", MatchEpisode: 1, Overview: "Special overview"},
+		},
+		CoverStories: []CoverStoryEntry{
+			{ID: "COV_BUGGY", MatchArc: "The Adventures of Buggy's Crew", MatchEpisode: 1, Overview: "Buggy cover story"},
+		},
+	})
+	if err := os.WriteFile(specialsPath, specialsPayload, 0o644); err != nil {
+		t.Fatalf("write specials.json: %v", err)
+	}
+
+	// Stage optional edit input file under fresh dataDir/edits/muhnpace.json.
+	muhnInput := filepath.Join(dataDir, "edits", "muhnpace.json")
+	if err := os.MkdirAll(filepath.Dir(muhnInput), 0o755); err != nil {
+		t.Fatalf("mkdir edits dir: %v", err)
+	}
+	if err := os.WriteFile(muhnInput, []byte(`{
+  "episodes": [
+    {
+      "id": "MUHN_1",
+      "season": 1,
+      "episode": 1,
+      "arc": "Romance Dawn",
+      "title": "Muhn Romance Dawn 01",
+      "variants": [
+        {
+          "variant": "regular",
+          "infoHash": "`+hashMuhn1+`",
+          "fileIdx": 0,
+          "fileName": "[Muhn Pace] 01.mkv",
+          "resolution": "1080p"
+        }
+      ]
+    }
+  ]
+}`), 0o644); err != nil {
+		t.Fatalf("write muhnpace input: %v", err)
+	}
+
+	summary, err := Run(context.Background(), ScrapeOptions{
+		DataDir:      dataDir,
+		ArcsPath:     arcsPath,
+		KaiPath:      kaiPath,
+		EditsPath:    editsPath,
+		SpecialsPath: specialsPath,
+		Sheets: &fakeSheets{
+			episodes: []SheetEpisode{
+				{Arc: "Romance Dawn", Number: 1, Title: "Romance Dawn 01", AnimeEpisodes: "1-2", Download: SheetDownload{CRC32: "AAAA1111", NyaaURL: "https://nyaa.example/view/1"}},
+				{Arc: "The Adventures of Buggy's Crew", Number: 1, Title: "Buggy's Crew", AnimeEpisodes: "46-47", Download: SheetDownload{CRC32: "BBBB2222", NyaaURL: "https://nyaa.example/view/2"}},
+				{Arc: "Specials", Number: 1, Title: "Episode 0", Download: SheetDownload{CRC32: "CCCC3333", NyaaURL: "https://nyaa.example/view/3"}},
+			},
+		},
+		Nyaa: &fakeNyaa{
+			resolved: map[string]struct{ id, hash string }{
+				"https://nyaa.example/view/1": {id: "1", hash: hashRO1},
+				"https://nyaa.example/view/2": {id: "2", hash: hashBuggy1},
+				"https://nyaa.example/view/3": {id: "3", hash: hashSP1},
+			},
+		},
+		Torrents: &fakeTorrents{
+			byHash: map[string]*TorrentInfo{
+				hashRO1:    {InfoHash: hashRO1, Files: []TorrentFile{{Index: 0, Name: "RO1 [AAAA1111].mkv", Size: 10}}},
+				hashBuggy1: {InfoHash: hashBuggy1, Files: []TorrentFile{{Index: 0, Name: "BG1 [BBBB2222].mkv", Size: 10}}},
+				hashSP1:    {InfoHash: hashSP1, Files: []TorrentFile{{Index: 0, Name: "SP1 [CCCC3333].mkv", Size: 10}}},
+			},
+		},
+		Subtitles: &fakeSubtitles{},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if summary.OnePaceEpisodes != 3 || summary.KaiEpisodes != 1 || summary.AdditionalSeries != 1 || summary.Episodes != 5 {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+
+	// Verify index.json contains One Pace, Kai alias (AL_1 -> Arabasta), and Muhn Pace (SeriesID=muhnpace).
+	idxRaw, err := os.ReadFile(filepath.Join(dataDir, "data", "index.json"))
+	if err != nil {
+		t.Fatalf("read index.json: %v", err)
+	}
+	var idx catalog.Index
+	if err := json.Unmarshal(idxRaw, &idx); err != nil {
+		t.Fatalf("unmarshal index.json: %v", err)
+	}
+	if al1, ok := idx.Episodes["AL_1"]; !ok || al1.Arc != "Arabasta" || al1.Season != 2 {
+		t.Fatalf("Kai alias episode AL_1 = (%+v, %v)", al1, ok)
+	}
+	if muhn1, ok := idx.Episodes["MUHN_1"]; !ok || muhn1.SeriesID != "muhnpace" {
+		t.Fatalf("MUHN_1 = (%+v, %v)", muhn1, ok)
+	}
+
+	// Verify onepace.json has Season 0 special and [Cover Story] tag.
+	opRaw, err := os.ReadFile(filepath.Join(dataDir, "meta", "series", "onepace.json"))
+	if err != nil {
+		t.Fatalf("read onepace.json: %v", err)
+	}
+	var opMeta catalog.MetaResponse
+	_ = json.Unmarshal(opRaw, &opMeta)
+	if len(opMeta.Meta.Videos) != 4 {
+		t.Fatalf("expected 4 videos in onepace.json, got %d: %+v", len(opMeta.Meta.Videos), opMeta.Meta.Videos)
+	}
+	if !opMeta.Meta.Videos[0].IsSpecial || opMeta.Meta.Videos[0].Season != 0 || opMeta.Meta.Videos[0].ID != "SP_1" {
+		t.Fatalf("expected SP_1 moved to Season 0 special, got %+v", opMeta.Meta.Videos[0])
+	}
+	if !opMeta.Meta.Videos[3].IsCoverStory || opMeta.Meta.Videos[3].Title != "[Cover Story] Buggy's Crew" {
+		t.Fatalf("expected BUGGYS_CREW_1 tagged as cover story, got %+v", opMeta.Meta.Videos[3])
+	}
+
+	// Verify generated seriesCatalog.json includes onepace & muhnpace, excludes missing onigashima.
+	catRaw, err := os.ReadFile(filepath.Join(dataDir, "catalog", "series", "seriesCatalog.json"))
+	if err != nil {
+		t.Fatalf("read seriesCatalog.json: %v", err)
+	}
+	var cat catalog.CatalogResponse
+	_ = json.Unmarshal(catRaw, &cat)
+	if len(cat.Metas) != 2 || cat.Metas[0].ID != "onepace" || cat.Metas[1].ID != "muhnpace" {
+		t.Fatalf("generated seriesCatalog.json = %+v", cat.Metas)
+	}
+
+	// Verify version.json includes all 5 files (index, catalog, onepace.json, muhnpace.json).
+	vRaw, err := os.ReadFile(filepath.Join(dataDir, "version.json"))
+	if err != nil {
+		t.Fatalf("read version.json: %v", err)
+	}
+	var manifest DataVersionManifest
+	_ = json.Unmarshal(vRaw, &manifest)
+	for _, rel := range []string{indexRelPath, catalogRelPath, metaRelPath, "meta/series/muhnpace.json"} {
+		entry, ok := manifest.Files[rel]
+		if !ok {
+			t.Fatalf("missing %s in version.json", rel)
+		}
+		disk, err := os.ReadFile(filepath.Join(dataDir, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		sum := sha256.Sum256(disk)
+		if entry.SHA256 != hex.EncodeToString(sum[:]) || entry.Size != int64(len(disk)) {
+			t.Fatalf("digest/size mismatch for %s in version.json", rel)
+		}
+	}
+}
+
+func TestRunDuplicateEpisodeIDAcrossEditsFails(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "out")
+	arcsPath, kaiPath := writeTestConfigs(t, tmp, KaiDataset{})
+
+	editsPath := filepath.Join(tmp, "edits.json")
+	editsPayload, _ := json.Marshal(EditsConfig{
+		Edits: []EditDefinition{
+			defaultOnePaceEditDefinition(),
+			{ID: "dup", Name: "Dup Edit", Enabled: true, Optional: true, InputFile: "edits/dup.json"},
+		},
+	})
+	if err := os.WriteFile(editsPath, editsPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dupInput := filepath.Join(dataDir, "edits", "dup.json")
+	if err := os.MkdirAll(filepath.Dir(dupInput), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dupInput, []byte(`{
+  "episodes": [
+    {"id": "RO_1", "season": 1, "episode": 1, "title": "Colliding ID", "variants": [{"infoHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+  ]
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const h = "1111111111111111111111111111111111111111"
+	_, err := Run(context.Background(), ScrapeOptions{
+		DataDir:   dataDir,
+		ArcsPath:  arcsPath,
+		KaiPath:   kaiPath,
+		EditsPath: editsPath,
+		Sheets: &fakeSheets{
+			episodes: []SheetEpisode{
+				{Arc: "Romance Dawn", Number: 1, Title: "Ep 1", Download: SheetDownload{CRC32: "AAAAAAAA", NyaaURL: "https://nyaa.example/view/1"}},
+			},
+		},
+		Nyaa: &fakeNyaa{
+			resolved: map[string]struct{ id, hash string }{
+				"https://nyaa.example/view/1": {id: "1", hash: h},
+			},
+		},
+		Torrents: &fakeTorrents{
+			byHash: map[string]*TorrentInfo{
+				h: {InfoHash: h, Files: []TorrentFile{{Index: 0, Name: "ep [AAAAAAAA].mkv", Size: 10}}},
+			},
+		},
+		Subtitles: &fakeSubtitles{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "duplicate episode id") {
+		t.Fatalf("expected duplicate episode id error across edits, got %v", err)
+	}
 }

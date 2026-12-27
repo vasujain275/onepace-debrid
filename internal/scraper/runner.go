@@ -11,7 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -151,6 +151,8 @@ type ScrapeOptions struct {
 	SubtitlesDir string
 	ArcsPath     string
 	KaiPath      string
+	EditsPath    string
+	SpecialsPath string
 	RSSEnabled   bool
 	RSSURL       string
 	WatchEnabled bool
@@ -173,6 +175,7 @@ type ScrapeSummary struct {
 	Episodes           int      `json:"episodes"`
 	OnePaceEpisodes    int      `json:"onePaceEpisodes"`
 	KaiEpisodes        int      `json:"kaiEpisodes"`
+	AdditionalSeries   int      `json:"additionalSeries,omitempty"`
 	ExtendedVariants   int      `json:"extendedVariants"`
 	RemovedSubtitles   int      `json:"removedSubtitles"`
 	RSSEnriched        int      `json:"rssEnriched"`
@@ -236,6 +239,37 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 	kai, err := LoadKaiDataset(kaiPath)
 	if err != nil {
 		return nil, err
+	}
+
+	var editsCfg *EditsConfig
+	if strings.TrimSpace(opts.EditsPath) != "" {
+		editsCfg, err = LoadEditsConfig(opts.EditsPath)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		defaultEditsPath := filepath.Join("config", "edits.json")
+		editsCfg, err = LoadEditsConfig(defaultEditsPath)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			editsCfg = defaultEditsConfig()
+		}
+	}
+
+	var specialsCfg *SpecialsConfig
+	if strings.TrimSpace(opts.SpecialsPath) != "" {
+		specialsCfg, err = LoadSpecialsConfig(opts.SpecialsPath)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		defaultSpecialsPath := filepath.Join("config", "specials.json")
+		specialsCfg, err = LoadSpecialsConfig(defaultSpecialsPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
 	}
 
 	sheets := opts.Sheets
@@ -573,11 +607,11 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 			continue
 		}
 
-		prefix, ok := prefixes[ke.Arc]
+		canonArc, prefix, ok := canonicalArcName(ke.Arc, prefixes)
 		if !ok {
 			return nil, fmt.Errorf("unknown kai arc %q at index %d", ke.Arc, i)
 		}
-		season := seasonByArc[ke.Arc]
+		season := seasonByArc[canonArc]
 		maxEpBySeason[season]++
 		epNum := maxEpBySeason[season]
 		id := fmt.Sprintf("%s_%d", prefix, epNum)
@@ -590,7 +624,7 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 			ID:            id,
 			Season:        season,
 			Episode:       epNum,
-			Arc:           ke.Arc,
+			Arc:           canonArc,
 			Title:         ke.Title,
 			AnimeEpisodes: ke.AnimeEpisodes,
 			Variants: []catalog.StreamVariant{
@@ -620,13 +654,45 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 		summary.KaiEpisodes++
 	}
 
-	sort.Slice(videos, func(i, j int) bool {
-		if videos[i].Season != videos[j].Season {
-			return videos[i].Season < videos[j].Season
+	videos = ApplySpecialsAndCoverStories(videos, episodes, specialsCfg)
+
+	onepaceDef := defaultOnePaceEditDefinition()
+	for _, def := range editsCfg.Edits {
+		if def.ID == "onepace" {
+			onepaceDef = def
+			break
 		}
-		return videos[i].Episode < videos[j].Episode
-	})
-	summary.Episodes = len(videos)
+	}
+	onepaceMeta := buildSeriesMetaFromDef(onepaceDef, videos)
+	availableMeta := map[string]*catalog.MetaResponse{
+		"onepace": &onepaceMeta,
+	}
+
+	for _, def := range editsCfg.Edits {
+		if !def.Enabled || def.ID == "onepace" {
+			continue
+		}
+		editMeta, editEps, found, err := LoadOptionalEdit(dataDir, def)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			continue
+		}
+		for epID, ep := range editEps {
+			if _, exists := episodes[epID]; exists {
+				return nil, fmt.Errorf("duplicate episode id %q across edits", epID)
+			}
+			episodes[epID] = ep
+		}
+		availableMeta[def.ID] = editMeta
+		summary.AdditionalSeries++
+	}
+
+	summary.Episodes = len(episodes)
+	if summary.Episodes == 0 && len(videos) > 0 {
+		summary.Episodes = len(videos)
+	}
 
 	indexPayload := catalog.Index{
 		SchemaVersion: catalogSchemaVersion,
@@ -642,13 +708,48 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 		return nil, fmt.Errorf("write index.json: %w", err)
 	}
 
-	metaBytes, err := json.MarshalIndent(buildSeriesMeta(videos), "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("marshal meta: %w", err)
+	metaDir := filepath.Join(dataDir, "meta", "series")
+	metaIDs := make([]string, 0, len(availableMeta))
+	for id := range availableMeta {
+		metaIDs = append(metaIDs, id)
 	}
-	metaBytes = append(metaBytes, '\n')
-	if err := writeFileAtomic(filepath.Join(dataDir, "meta", "series", "onepace.json"), metaBytes); err != nil {
-		return nil, fmt.Errorf("write meta/series/onepace.json: %w", err)
+	slices.Sort(metaIDs)
+
+	writtenMetaFiles := make(map[string][]byte, len(metaIDs))
+	for _, id := range metaIDs {
+		relPath := "meta/series/" + id + ".json"
+		metaBytes, err := json.MarshalIndent(availableMeta[id], "", "  ")
+		if err != nil {
+			return nil, fmt.Errorf("marshal meta %s: %w", id, err)
+		}
+		metaBytes = append(metaBytes, '\n')
+		if err := writeFileAtomic(filepath.Join(metaDir, id+".json"), metaBytes); err != nil {
+			return nil, fmt.Errorf("write %s: %w", relPath, err)
+		}
+		writtenMetaFiles[relPath] = metaBytes
+	}
+
+	// Remove stale meta/series/*.json files from previous runs if an optional edit was disabled/removed.
+	if entries, err := os.ReadDir(metaDir); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+				continue
+			}
+			relPath := "meta/series/" + entry.Name()
+			if _, keep := writtenMetaFiles[relPath]; !keep {
+				_ = os.Remove(filepath.Join(metaDir, entry.Name()))
+			}
+		}
+	}
+
+	seriesCatalog := BuildSeriesCatalog(editsCfg.Edits, availableMeta)
+	catalogBytes, err := json.MarshalIndent(seriesCatalog, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal seriesCatalog.json: %w", err)
+	}
+	catalogBytes = append(catalogBytes, '\n')
+	if err := writeFileAtomic(filepath.Join(dataDir, filepath.FromSlash(catalogRelPath)), catalogBytes); err != nil {
+		return nil, fmt.Errorf("write %s: %w", catalogRelPath, err)
 	}
 
 	removed, err := CleanStaleSubtitles(staticDir, keepPaths)
@@ -657,22 +758,18 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 	}
 	summary.RemovedSubtitles = removed
 
+	manifestFiles := map[string]DataVersionFile{
+		indexRelPath:   dataVersionFile(indexRelPath, indexBytes),
+		catalogRelPath: dataVersionFile(catalogRelPath, catalogBytes),
+	}
+	for relPath, metaBytes := range writtenMetaFiles {
+		manifestFiles[relPath] = dataVersionFile(relPath, metaBytes)
+	}
 	manifest := DataVersionManifest{
 		SchemaVersion: catalogSchemaVersion,
 		GeneratedAt:   generatedAt,
 		Episodes:      summary.Episodes,
-		Files: map[string]DataVersionFile{
-			indexRelPath: dataVersionFile(indexRelPath, indexBytes),
-			metaRelPath:  dataVersionFile(metaRelPath, metaBytes),
-		},
-	}
-	catalogBytes, err := os.ReadFile(filepath.Join(dataDir, filepath.FromSlash(catalogRelPath)))
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("read %s: %w", catalogRelPath, err)
-		}
-	} else {
-		manifest.Files[catalogRelPath] = dataVersionFile(catalogRelPath, catalogBytes)
+		Files:         manifestFiles,
 	}
 	versionBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -687,6 +784,7 @@ func Run(ctx context.Context, opts ScrapeOptions) (*ScrapeSummary, error) {
 		"episodes", summary.Episodes,
 		"onePaceEpisodes", summary.OnePaceEpisodes,
 		"kaiEpisodes", summary.KaiEpisodes,
+		"additionalSeries", summary.AdditionalSeries,
 		"extendedVariants", summary.ExtendedVariants,
 		"rssEnriched", summary.RSSEnriched,
 		"thumbnailsAttached", summary.ThumbnailsAttached,
@@ -842,18 +940,47 @@ func dataVersionFile(relPath string, content []byte) DataVersionFile {
 }
 
 func buildSeriesMeta(videos []catalog.Video) catalog.MetaResponse {
+	return buildSeriesMetaFromDef(defaultOnePaceEditDefinition(), videos)
+}
+
+func buildSeriesMetaFromDef(def EditDefinition, videos []catalog.Video) catalog.MetaResponse {
+	base := defaultOnePaceEditDefinition()
+	name := strings.TrimSpace(def.Name)
+	if name == "" {
+		name = base.Name
+	}
+	poster := strings.TrimSpace(def.Poster)
+	if poster == "" {
+		poster = base.Poster
+	}
+	desc := strings.TrimSpace(def.Description)
+	if desc == "" {
+		desc = base.Description
+	}
+	logo := strings.TrimSpace(def.Logo)
+	if logo == "" {
+		logo = base.Logo
+	}
+	bg := strings.TrimSpace(def.Background)
+	if bg == "" {
+		bg = base.Background
+	}
+	genres := def.Genres
+	if len(genres) == 0 {
+		genres = base.Genres
+	}
 	return catalog.MetaResponse{
 		Meta: catalog.Meta{
 			ID:          "onepace",
 			Type:        "series",
-			Name:        "One Pace",
-			Poster:      "https://image.tmdb.org/t/p/original/kuOOvNZWcUWmkftvmoiWEHk0Fsk.jpg",
+			Name:        name,
+			Poster:      poster,
 			Website:     "https://onepace.net",
-			Genres:      []string{"Animation", "Fantasy", "Comedy", "Adventure", "Action"},
-			Description: "One Pace is a fan project that recuts the One Piece anime in an endeavor to bring it more in line with the pacing of the original manga by Eiichiro Oda. The team accomplishes this by removing filler scenes not present in the source material. This process requires meticulous editing and quality control to ensure seamless music and transitions.",
+			Genres:      genres,
+			Description: desc,
 			Director:    []string{"Toei Animation"},
-			Logo:        "https://onepace-data.191227.xyz/assets/one-pace-logo.svg",
-			Background:  "https://wallpaperaccess.com/full/1188345.png",
+			Logo:        logo,
+			Background:  bg,
 			Videos:      videos,
 		},
 	}

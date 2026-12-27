@@ -80,7 +80,7 @@ func runScrape() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	_, err = scraper.Run(ctx, scraper.ScrapeOptions{
+	opts := scraper.ScrapeOptions{
 		DataDir:      dataDir,
 		CacheDir:     filepath.Join(dataDir, "cache"),
 		SubtitlesDir: subtitlesDir,
@@ -92,6 +92,19 @@ func runScrape() error {
 		WatchURL:     watchURL,
 		APIKey:       apiKey,
 		Logger:       logger,
-	})
+	}
+	if editsPath := filepath.Join("config", "edits.json"); fileExists(editsPath) {
+		opts.EditsPath = editsPath
+	}
+	if specialsPath := filepath.Join("config", "specials.json"); fileExists(specialsPath) {
+		opts.SpecialsPath = specialsPath
+	}
+
+	_, err = scraper.Run(ctx, opts)
 	return err
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }

@@ -1068,3 +1068,100 @@ func TestE2EMultiProviderStacking(t *testing.T) {
 		t.Fatalf("secret leaked in logs: %s", logs)
 	}
 }
+
+func TestE2EMultiSeriesCatalogMetaAndPlayback(t *testing.T) {
+	const muhnHash = "3333333333333333333333333333333333333333"
+	const muhnFile = "[Muhn Pace] Romance Dawn 01 [1080p].mkv"
+
+	e := newE2EEnv(t, false, "", "")
+	e.torbox.mu.Lock()
+	e.torbox.filesByHash[muhnHash] = []e2eMockFile{{ID: 303, Name: muhnFile, Size: 512 * 1024 * 1024}}
+	e.torbox.cachedHashes[muhnHash] = true
+	e.torbox.mu.Unlock()
+
+	catBytes, _ := json.Marshal(catalog.CatalogResponse{
+		Metas: []catalog.CatalogItem{
+			{Type: "series", ID: "onepace", Name: "One Pace", Genres: []string{"One Pace"}},
+			{Type: "series", ID: "muhnpace", Name: "Muhn Pace", Genres: []string{"Alternative Edits"}},
+		},
+	})
+	onePaceBytes, _ := json.Marshal(catalog.MetaResponse{
+		Meta: catalog.Meta{
+			ID:     "onepace",
+			Type:   "series",
+			Name:   "One Pace",
+			Videos: []catalog.Video{{Season: 1, Episode: 1, ID: "RO_1", Title: "Romance Dawn 01"}},
+		},
+	})
+	muhnBytes, _ := json.Marshal(catalog.MetaResponse{
+		Meta: catalog.Meta{
+			ID:     "muhnpace",
+			Type:   "series",
+			Name:   "Muhn Pace",
+			Videos: []catalog.Video{{Season: 1, Episode: 1, ID: "MUHN_1", Title: "Muhn Romance Dawn 01"}},
+		},
+	})
+	idxBytes, _ := json.Marshal(catalog.Index{
+		SchemaVersion: 1,
+		GeneratedAt:   "2026-01-01T00:00:00Z",
+		Episodes: map[string]catalog.EpisodeEntry{
+			"RO_1": {
+				ID: "RO_1", Season: 1, Episode: 1, Arc: "Romance Dawn", Title: "Romance Dawn 01",
+				Variants: []catalog.StreamVariant{{Variant: "regular", Source: "onepace", InfoHash: e2eRegularHash, FileIdx: intPtr(0), FileName: e2eRegularFile}},
+			},
+			"MUHN_1": {
+				ID: "MUHN_1", SeriesID: "muhnpace", Season: 1, Episode: 1, Arc: "Romance Dawn", Title: "Muhn Romance Dawn 01",
+				Variants: []catalog.StreamVariant{{Variant: "regular", Source: "muhnpace", InfoHash: muhnHash, FileIdx: intPtr(0), FileName: muhnFile, Resolution: "1080p", AudioTracks: []string{"en"}}},
+			},
+		},
+	})
+	if err := e.store.LoadBytesMulti(catBytes, map[string][]byte{"onepace": onePaceBytes, "muhnpace": muhnBytes}, idxBytes); err != nil {
+		t.Fatalf("LoadBytesMulti: %v", err)
+	}
+
+	_, tok, body := e2eGenerateToken(t, e.router, url.Values{
+		"provider_order":  {debrid.ProviderTorBox},
+		"key_torbox":      {e2eAPIKey},
+		"allow_uncached":  {"off"},
+		"p2p_fallback":    {"off"},
+		"pixeldrain_mode": {security.PixeldrainOff},
+	})
+	if tok == "" {
+		t.Fatalf("failed to generate token: %s", body)
+	}
+
+	// Filter catalog by genre=Alternative Edits.
+	rr := doReq(e.router, http.MethodGet, "/c/"+tok+"/catalog/series/seriesCatalog/genre=Alternative%20Edits.json", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("genre catalog status = %d", rr.Code)
+	}
+	var cat catalog.CatalogResponse
+	_ = json.Unmarshal(rr.Body.Bytes(), &cat)
+	if len(cat.Metas) != 1 || cat.Metas[0].ID != "muhnpace" {
+		t.Fatalf("genre catalog = %+v, want [muhnpace]", cat.Metas)
+	}
+
+	// Fetch muhnpace meta and unknown meta 404.
+	rr = doReq(e.router, http.MethodGet, "/c/"+tok+"/meta/series/muhnpace.json", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("muhnpace meta status = %d", rr.Code)
+	}
+	if rr404 := doReq(e.router, http.MethodGet, "/c/"+tok+"/meta/series/nonexistent.json", nil); rr404.Code != http.StatusNotFound {
+		t.Fatalf("unknown meta status = %d, want 404", rr404.Code)
+	}
+
+	// Stream and play MUHN_1 through TorBox.
+	rr = doReq(e.router, http.MethodGet, "/c/"+tok+"/stream/series/MUHN_1.json", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("MUHN_1 stream status = %d", rr.Code)
+	}
+	var streams addon.StreamResponse
+	_ = json.Unmarshal(rr.Body.Bytes(), &streams)
+	if len(streams.Streams) != 1 || !strings.HasPrefix(streams.Streams[0].Name, "[TB+]") {
+		t.Fatalf("unexpected MUHN_1 streams: %+v", streams.Streams)
+	}
+	rrPlay := doReq(e.router, http.MethodGet, "/c/"+tok+"/play/MUHN_1?variant=regular&provider=torbox", nil)
+	if rrPlay.Code != http.StatusFound || !strings.HasPrefix(rrPlay.Header().Get("Location"), "https://cdn.mock-torbox.test/dl/") {
+		t.Fatalf("MUHN_1 play = (%d, %q)", rrPlay.Code, rrPlay.Header().Get("Location"))
+	}
+}

@@ -1,0 +1,81 @@
+{
+  "edits": [
+    {
+      "id": "onepace",
+      "name": "One Pace",
+      "genre": "One Pace",
+      "description": "One Pace is a fan project that recuts the One Piece anime in an endeavor to bring it more in line with the pacing of the original manga by Eiichiro Oda. The team accomplishes this by removing filler scenes not present in the source material. This process requires meticulous editing and quality control to ensure seamless music and transitions.",
+      "idPrefix": "",
+      "poster": "https://image.tmdb.org/t/p/original/kuOOvNZWcUWmkftvmoiWEHk0Fsk.jpg",
+      "background": "https://wallpaperaccess.com/full/1188345.png",
+      "logo": "https://onepace-data.191227.xyz/assets/one-pace-logo.svg",
+      "genres": [
+        "One Pace",
+        "Animation",
+        "Fantasy",
+        "Comedy",
+        "Adventure",
+        "Action"
+      ],
+      "enabled": true,
+      "optional": false
+    },
+    {
+      "id": "muhnpace",
+      "name": "Muhn Pace",
+      "genre": "Alternative Edits",
+      "description": "English dub-focused pacing edit of One Piece crafted for dubbed viewing with streamlined episode transitions across major story arcs.",
+      "idPrefix": "MUHN",
+      "poster": "https://image.tmdb.org/t/p/original/kuOOvNZWcUWmkftvmoiWEHk0Fsk.jpg",
+      "background": "https://wallpaperaccess.com/full/1188345.png",
+      "logo": "https://onepace-data.191227.xyz/assets/one-pace-logo.svg",
+      "genres": [
+        "Alternative Edits",
+        "Animation",
+        "Adventure",
+        "Action"
+      ],
+      "enabled": true,
+      "optional": true,
+      "inputFile": "edits/muhnpace.json"
+    },
+    {
+      "id": "onigashima",
+      "name": "Onigashima Paced",
+      "genre": "Alternative Edits",
+      "description": "Focused pacing edit of the Wano Onigashima Raid, tightening battle sequences and trimming recap bloat to follow manga pacing.",
+      "idPrefix": "ONIG",
+      "poster": "https://image.tmdb.org/t/p/original/kuOOvNZWcUWmkftvmoiWEHk0Fsk.jpg",
+      "background": "https://wallpaperaccess.com/full/1188345.png",
+      "logo": "https://onepace-data.191227.xyz/assets/one-pace-logo.svg",
+      "genres": [
+        "Alternative Edits",
+        "Animation",
+        "Adventure",
+        "Action"
+      ],
+      "enabled": true,
+      "optional": true,
+      "inputFile": "edits/onigashima.json"
+    },
+    {
+      "id": "kumashaved",
+      "name": "Shaved Egghead & Kuma Cut",
+      "genre": "Alternative Edits",
+      "description": "Tightened pacing edit covering the Egghead Island arc and Bartholomew Kuma's flashback with streamlined transitions.",
+      "idPrefix": "KUMA",
+      "poster": "https://image.tmdb.org/t/p/original/kuOOvNZWcUWmkftvmoiWEHk0Fsk.jpg",
+      "background": "https://wallpaperaccess.com/full/1188345.png",
+      "logo": "https://onepace-data.191227.xyz/assets/one-pace-logo.svg",
+      "genres": [
+        "Alternative Edits",
+        "Animation",
+        "Adventure",
+        "Action"
+      ],
+      "enabled": true,
+      "optional": true,
+      "inputFile": "edits/kumashaved.json"
+    }
+  ]
+}

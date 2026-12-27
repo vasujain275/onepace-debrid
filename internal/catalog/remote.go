@@ -20,6 +20,7 @@ const (
 	remoteManifestPath     = "version.json"
 	remoteIndexPath        = "data/index.json"
 	remoteMetaPath         = "meta/series/onepace.json"
+	remoteMetaPrefix       = "meta/series/"
 	remoteCatalogPath      = "catalog/series/seriesCatalog.json"
 	maxRemoteFileBytes     = 16 << 20 // 16 MiB
 	defaultRemoteTimeout   = 15 * time.Second
@@ -56,29 +57,34 @@ type RemoteSyncer struct {
 	HTTPClient *http.Client
 	Logger     *slog.Logger
 
-	mu         sync.Mutex
-	lastETag   string
-	lastHashes map[string]string
+	mu           sync.Mutex
+	lastETag     string
+	lastHashes   map[string]string
+	lastPayloads map[string][]byte
 }
 
-// NewRemoteSyncer constructs a RemoteSyncer with a 15s HTTP timeout.
+// NewRemoteSyncer constructs a RemoteSyncer with a 15s HTTP timeout and seeds
+// cached SHA-256 hashes from CacheDir/version.json when available.
 func NewRemoteSyncer(baseURL, cacheDir string, store *Store, logger *slog.Logger) *RemoteSyncer {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &RemoteSyncer{
+	rs := &RemoteSyncer{
 		BaseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		CacheDir:   cacheDir,
 		Store:      store,
 		HTTPClient: &http.Client{Timeout: defaultRemoteTimeout},
 		Logger:     logger,
 	}
+	rs.seedFromCache()
+	return rs
 }
 
 // Sync checks version.json with If-None-Match, downloads any changed snapshot
-// files, verifies exact lowercase SHA-256 digests, swaps the in-memory store,
-// and performs a best-effort atomic write to CacheDir. It returns true when a
-// new snapshot was loaded into Store.
+// files (the 3 core files plus any meta/series/*.json entries), verifies exact
+// lowercase SHA-256 digests, swaps the in-memory store, and performs a
+// best-effort atomic write to CacheDir. It returns true when a new snapshot was
+// loaded into Store.
 func (rs *RemoteSyncer) Sync(ctx context.Context) (bool, error) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
@@ -104,19 +110,27 @@ func (rs *RemoteSyncer) Sync(ctx context.Context) (bool, error) {
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
 		return false, fmt.Errorf("catalog: decode %s: %w", remoteManifestPath, err)
 	}
-	if err := validateRemoteManifest(manifest); err != nil {
+	targetHashes, metaKeys, err := validateAndCollectTargets(manifest)
+	if err != nil {
 		return false, err
 	}
 
-	if rs.Store.Loaded() && hashesEqual(rs.lastHashes, manifest.Files) {
+	if rs.Store.Loaded() && hashesEqual(rs.lastHashes, targetHashes) {
 		rs.lastETag = etag
 		return false, nil
 	}
 
-	payloads := make(map[string][]byte, len(requiredRemoteFiles))
-	newHashes := make(map[string]string, len(requiredRemoteFiles))
-	for _, key := range requiredRemoteFiles {
-		expected := manifest.Files[key].SHA256
+	payloads := make(map[string][]byte, len(targetHashes))
+	newHashes := make(map[string]string, len(targetHashes))
+	for key, expected := range targetHashes {
+		if rs.lastHashes[key] == expected {
+			if cached, ok := rs.cachedPayload(key, expected); ok {
+				payloads[key] = cached
+				newHashes[key] = expected
+				continue
+			}
+		}
+
 		body, _, _, err := rs.fetch(ctx, base+"/"+key, "")
 		if err != nil {
 			return false, fmt.Errorf("catalog: fetch %s: %w", key, err)
@@ -129,9 +143,14 @@ func (rs *RemoteSyncer) Sync(ctx context.Context) (bool, error) {
 		newHashes[key] = expected
 	}
 
-	if err := rs.Store.LoadBytes(
+	metas := make(map[string][]byte, len(metaKeys))
+	for seriesID, key := range metaKeys {
+		metas[seriesID] = payloads[key]
+	}
+
+	if err := rs.Store.LoadBytesMulti(
 		payloads[remoteCatalogPath],
-		payloads[remoteMetaPath],
+		metas,
 		payloads[remoteIndexPath],
 	); err != nil {
 		return false, err
@@ -143,6 +162,7 @@ func (rs *RemoteSyncer) Sync(ctx context.Context) (bool, error) {
 
 	rs.lastETag = etag
 	rs.lastHashes = newHashes
+	rs.lastPayloads = payloads
 	return true, nil
 }
 
@@ -181,6 +201,59 @@ func (rs *RemoteSyncer) Start(ctx context.Context, interval time.Duration) {
 	}
 }
 
+func (rs *RemoteSyncer) seedFromCache() {
+	if strings.TrimSpace(rs.CacheDir) == "" {
+		return
+	}
+	manifestBytes, err := os.ReadFile(filepath.Join(rs.CacheDir, remoteManifestPath))
+	if err != nil {
+		return
+	}
+	var manifest RemoteManifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		return
+	}
+	targets, _, err := validateAndCollectTargets(manifest)
+	if err != nil {
+		return
+	}
+	seeded := make(map[string]string, len(targets))
+	for key, expected := range targets {
+		data, err := os.ReadFile(filepath.Join(rs.CacheDir, filepath.FromSlash(key)))
+		if err != nil {
+			continue
+		}
+		actual := fmt.Sprintf("%x", sha256.Sum256(data))
+		if actual == expected {
+			seeded[key] = expected
+		}
+	}
+	if len(seeded) > 0 {
+		rs.lastHashes = seeded
+	}
+}
+
+func (rs *RemoteSyncer) cachedPayload(key, expectedSHA256 string) ([]byte, bool) {
+	if b, ok := rs.lastPayloads[key]; ok {
+		actual := fmt.Sprintf("%x", sha256.Sum256(b))
+		if actual == expectedSHA256 {
+			return b, true
+		}
+	}
+	if strings.TrimSpace(rs.CacheDir) == "" {
+		return nil, false
+	}
+	b, err := os.ReadFile(filepath.Join(rs.CacheDir, filepath.FromSlash(key)))
+	if err != nil {
+		return nil, false
+	}
+	actual := fmt.Sprintf("%x", sha256.Sum256(b))
+	if actual != expectedSHA256 {
+		return nil, false
+	}
+	return b, true
+}
+
 func (rs *RemoteSyncer) fetch(ctx context.Context, url, ifNoneMatch string) (body []byte, etag string, notModified bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -214,12 +287,27 @@ func (rs *RemoteSyncer) fetch(ctx context.Context, url, ifNoneMatch string) (bod
 }
 
 func (rs *RemoteSyncer) persistCache(payloads map[string][]byte, manifestBytes []byte) {
-	for _, key := range requiredRemoteFiles {
+	for key, data := range payloads {
 		dst := filepath.Join(rs.CacheDir, filepath.FromSlash(key))
-		if err := atomicWriteFile(dst, payloads[key]); err != nil {
+		if err := atomicWriteFile(dst, data); err != nil {
 			rs.logger().Warn("failed to cache remote catalog file", "path", dst, "error", err.Error())
 		}
 	}
+
+	// Remove stale meta/series/*.json files no longer present in the manifest.
+	metaDir := filepath.Join(rs.CacheDir, "meta", "series")
+	if entries, err := os.ReadDir(metaDir); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+				continue
+			}
+			rel := remoteMetaPrefix + entry.Name()
+			if _, ok := payloads[rel]; !ok {
+				_ = os.Remove(filepath.Join(metaDir, entry.Name()))
+			}
+		}
+	}
+
 	dst := filepath.Join(rs.CacheDir, remoteManifestPath)
 	if err := atomicWriteFile(dst, manifestBytes); err != nil {
 		rs.logger().Warn("failed to cache remote manifest", "path", dst, "error", err.Error())
@@ -240,23 +328,54 @@ func (rs *RemoteSyncer) logger() *slog.Logger {
 	return slog.Default()
 }
 
-func validateRemoteManifest(m RemoteManifest) error {
+func validateAndCollectTargets(m RemoteManifest) (targetHashes map[string]string, metaKeys map[string]string, err error) {
 	if m.SchemaVersion != 1 {
-		return fmt.Errorf("catalog: unsupported manifest schemaVersion %d", m.SchemaVersion)
+		return nil, nil, fmt.Errorf("catalog: unsupported manifest schemaVersion %d", m.SchemaVersion)
 	}
 	if m.Episodes <= 0 {
-		return fmt.Errorf("catalog: manifest reports invalid episode count %d", m.Episodes)
+		return nil, nil, fmt.Errorf("catalog: manifest reports invalid episode count %d", m.Episodes)
 	}
+
+	targetHashes = make(map[string]string, len(requiredRemoteFiles))
+	metaKeys = make(map[string]string)
+
 	for _, key := range requiredRemoteFiles {
 		f, ok := m.Files[key]
 		if !ok {
-			return fmt.Errorf("catalog: manifest missing required file %q", key)
+			return nil, nil, fmt.Errorf("catalog: manifest missing required file %q", key)
+		}
+		if f.Path != "" && f.Path != key {
+			return nil, nil, fmt.Errorf("catalog: manifest path mismatch for %q: got %q", key, f.Path)
 		}
 		if !isLowerHexSHA256(f.SHA256) {
-			return fmt.Errorf("catalog: manifest has invalid sha256 for %q", key)
+			return nil, nil, fmt.Errorf("catalog: manifest has invalid sha256 for %q", key)
 		}
+		targetHashes[key] = f.SHA256
 	}
-	return nil
+	metaKeys["onepace"] = remoteMetaPath
+
+	for key, f := range m.Files {
+		if !strings.HasPrefix(key, remoteMetaPrefix) {
+			continue
+		}
+		if f.Path != "" && f.Path != key {
+			return nil, nil, fmt.Errorf("catalog: manifest path mismatch for %q: got %q", key, f.Path)
+		}
+		if !strings.HasSuffix(key, ".json") {
+			return nil, nil, fmt.Errorf("catalog: invalid series meta path %q", key)
+		}
+		seriesID := strings.TrimSuffix(strings.TrimPrefix(key, remoteMetaPrefix), ".json")
+		if !IsValidSeriesID(seriesID) {
+			return nil, nil, fmt.Errorf("catalog: unsafe series meta path %q", key)
+		}
+		if !isLowerHexSHA256(f.SHA256) {
+			return nil, nil, fmt.Errorf("catalog: manifest has invalid sha256 for %q", key)
+		}
+		targetHashes[key] = f.SHA256
+		metaKeys[seriesID] = key
+	}
+
+	return targetHashes, metaKeys, nil
 }
 
 func isLowerHexSHA256(s string) bool {
@@ -272,12 +391,12 @@ func isLowerHexSHA256(s string) bool {
 	return true
 }
 
-func hashesEqual(prev map[string]string, next map[string]RemoteManifestFile) bool {
-	if len(prev) != len(requiredRemoteFiles) {
+func hashesEqual(prev, next map[string]string) bool {
+	if len(prev) != len(next) {
 		return false
 	}
-	for _, key := range requiredRemoteFiles {
-		if prev[key] != next[key].SHA256 {
+	for key, nextHash := range next {
+		if prev[key] != nextHash {
 			return false
 		}
 	}

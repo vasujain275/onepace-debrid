@@ -33,8 +33,9 @@ type ManifestCatalog struct {
 
 // ManifestExtra describes an optional or required catalog query parameter.
 type ManifestExtra struct {
-	Name       string `json:"name"`
-	IsRequired bool   `json:"isRequired"`
+	Name       string   `json:"name"`
+	IsRequired bool     `json:"isRequired"`
+	Options    []string `json:"options,omitempty"`
 }
 
 // ManifestBehaviorHints advertises configuration capabilities to Stremio clients.

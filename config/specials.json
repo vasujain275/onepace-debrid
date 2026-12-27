@@ -1,0 +1,73 @@
+{
+  "specials": [
+    {
+      "id": "SPEC_1",
+      "episode": 1,
+      "title": "Specials 01",
+      "overview": "Special release matched from the One Pace Specials collection.",
+      "matchArc": "Specials",
+      "matchEpisode": 1,
+      "showWithoutStreams": false
+    },
+    {
+      "id": "SPEC_2",
+      "episode": 2,
+      "title": "Specials 02",
+      "overview": "Special release matched from the One Pace Specials collection.",
+      "matchArc": "Specials",
+      "matchEpisode": 2,
+      "showWithoutStreams": false
+    },
+    {
+      "id": "SPEC_3",
+      "episode": 3,
+      "title": "Specials 03",
+      "overview": "Special release matched from the One Pace Specials collection.",
+      "matchArc": "Specials",
+      "matchEpisode": 3,
+      "showWithoutStreams": false
+    }
+  ],
+  "coverStories": [
+    {
+      "id": "COV_1",
+      "season": 7,
+      "title": "The Adventures of Buggy's Crew",
+      "overview": "Following his defeat by Luffy in Orange Town, Captain Buggy searches for his missing body parts and reunites with his crew.",
+      "animeEpisodes": "46-47",
+      "matchArc": "The Adventures of Buggy's Crew",
+      "matchEpisode": 1,
+      "showWithoutStreams": false
+    },
+    {
+      "id": "COV_2",
+      "season": 11,
+      "title": "The Trials of Koby-Meppo",
+      "overview": "Koby and Helmeppo begin their Marine training as chore boys before catching Vice Admiral Garp's attention.",
+      "animeEpisodes": "68-69",
+      "matchArc": "The Trials of Koby-Meppo",
+      "matchEpisode": 1,
+      "showWithoutStreams": false
+    },
+    {
+      "id": "COV_3",
+      "season": 25,
+      "title": "The Adventures of the Straw Hats 01",
+      "overview": "Separated at Sabaody Archipelago, the Straw Hat crew members land on distant islands across the world.",
+      "animeEpisodes": "418-421",
+      "matchArc": "The Adventures of the Straw Hats",
+      "matchEpisode": 1,
+      "showWithoutStreams": false
+    },
+    {
+      "id": "COV_4",
+      "season": 25,
+      "title": "The Adventures of the Straw Hats 02",
+      "overview": "The scattered Straw Hat crew members fight to survive and reunite with Luffy after Marineford.",
+      "animeEpisodes": "453-456",
+      "matchArc": "The Adventures of the Straw Hats",
+      "matchEpisode": 2,
+      "showWithoutStreams": false
+    }
+  ]
+}

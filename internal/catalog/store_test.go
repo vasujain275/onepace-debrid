@@ -403,3 +403,101 @@ func TestStoreLoadBytes(t *testing.T) {
 		})
 	}
 }
+
+func TestStoreMultiSeriesAndCatalogFiltered(t *testing.T) {
+	dir := t.TempDir()
+	writeValidFixture(t, dir)
+
+	// Override seriesCatalog.json with multi-genre entries and add muhnpace + onigashima meta files.
+	writeFixtureFile(t, filepath.Join(dir, "catalog", "series", "seriesCatalog.json"), CatalogResponse{
+		Metas: []CatalogItem{
+			{Type: "series", ID: "onepace", Name: "One Pace", Description: "Main manga cut", Genres: []string{"One Pace", "Action"}},
+			{Type: "series", ID: "muhnpace", Name: "Muhn Pace", Description: "English dub cut", Genres: []string{"Alternative Edits", "Action"}},
+			{Type: "series", ID: "onigashima", Name: "Onigashima Paced", Description: "Focused Wano raid", Genres: []string{"Alternative Edits"}},
+		},
+	})
+	writeFixtureFile(t, filepath.Join(dir, "meta", "series", "muhnpace.json"), MetaResponse{
+		Meta: Meta{
+			ID:     "muhnpace",
+			Type:   "series",
+			Name:   "Muhn Pace",
+			Videos: []Video{{Season: 1, Episode: 1, ID: "MUHN_1", Title: "Muhn Ep 1"}},
+		},
+	})
+	writeFixtureFile(t, filepath.Join(dir, "meta", "series", "onigashima.json"), MetaResponse{
+		Meta: Meta{
+			ID:     "onigashima",
+			Type:   "series",
+			Name:   "Onigashima Paced",
+			Videos: []Video{{Season: 1, Episode: 1, ID: "ONIG_1", Title: "Onigashima 1"}},
+		},
+	})
+
+	s := NewStore()
+	if got := s.SeriesIDs(); got != nil {
+		t.Fatalf("SeriesIDs() before load = %v, want nil", got)
+	}
+	if _, ok := s.MetaByID("onepace"); ok {
+		t.Fatal("MetaByID() before load = true, want false")
+	}
+
+	if err := s.Load(dir); err != nil {
+		t.Fatalf("Load() multi-series error = %v", err)
+	}
+
+	wantSeries := []string{"muhnpace", "onepace", "onigashima"}
+	gotSeries := s.SeriesIDs()
+	if len(gotSeries) != len(wantSeries) {
+		t.Fatalf("SeriesIDs() = %v, want %v", gotSeries, wantSeries)
+	}
+	for i := range wantSeries {
+		if gotSeries[i] != wantSeries[i] {
+			t.Fatalf("SeriesIDs()[%d] = %q, want %q", i, gotSeries[i], wantSeries[i])
+		}
+	}
+
+	if m, ok := s.MetaByID("muhnpace"); !ok || m.Meta.ID != "muhnpace" || len(m.Meta.Videos) != 1 {
+		t.Fatalf("MetaByID(muhnpace) = (%#v, %v)", m, ok)
+	}
+	if m, ok := s.MetaByID("onepace"); !ok || m.Meta.ID != "onepace" {
+		t.Fatalf("MetaByID(onepace) = (%#v, %v)", m, ok)
+	}
+	if _, ok := s.MetaByID("unknown"); ok {
+		t.Fatal("MetaByID(unknown) = true, want false")
+	}
+
+	// CatalogFiltered: exact case-insensitive genre match + substring search.
+	alt := s.CatalogFiltered("", "alternative edits")
+	if len(alt.Metas) != 2 || alt.Metas[0].ID != "muhnpace" || alt.Metas[1].ID != "onigashima" {
+		t.Fatalf("CatalogFiltered(\"\", \"alternative edits\") = %+v", alt.Metas)
+	}
+	combined := s.CatalogFiltered("raid", "Alternative Edits")
+	if len(combined.Metas) != 1 || combined.Metas[0].ID != "onigashima" {
+		t.Fatalf("CatalogFiltered(\"raid\", \"Alternative Edits\") = %+v", combined.Metas)
+	}
+	partialGenre := s.CatalogFiltered("", "Alternative")
+	if len(partialGenre.Metas) != 0 {
+		t.Fatalf("partial genre should not match exact genre filter, got %+v", partialGenre.Metas)
+	}
+
+	// Corrupt extra meta JSON must fail Load and preserve previous valid snapshot.
+	if err := os.WriteFile(filepath.Join(dir, "meta", "series", "muhnpace.json"), []byte("{bad-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Load(dir); err == nil {
+		t.Fatal("Load() with invalid extra meta succeeded, want error")
+	}
+	if m, ok := s.MetaByID("muhnpace"); !ok || m.Meta.Name != "Muhn Pace" {
+		t.Fatalf("previous multi-series snapshot lost after failed reload: (%#v, %v)", m, ok)
+	}
+
+	// LoadBytesMulti requires onepace meta.
+	catJSON := []byte(`{"metas":[{"type":"series","id":"muhnpace","name":"Muhn Pace"}]}`)
+	idxJSON := []byte(`{"schemaVersion":1,"episodes":{"MUHN_1":{"id":"MUHN_1","seriesId":"muhnpace","season":1,"episode":1,"title":"Ep 1"}}}`)
+	err := s.LoadBytesMulti(catJSON, map[string][]byte{
+		"muhnpace": []byte(`{"meta":{"id":"muhnpace","type":"series","name":"Muhn Pace","videos":[]}}`),
+	}, idxJSON)
+	if !errors.Is(err, ErrMissingOnePaceMeta) {
+		t.Fatalf("LoadBytesMulti without onepace error = %v, want ErrMissingOnePaceMeta", err)
+	}
+}

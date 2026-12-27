@@ -237,17 +237,15 @@ func (s *Service) Manifest(cfg *security.UserConfig, passwordRequired bool) Mani
 		Types:       []string{"series"},
 		Resources: []any{
 			"catalog",
-			ManifestResource{Name: "meta", Types: []string{"series"}, IDPrefixes: []string{"onepace"}},
+			ManifestResource{Name: "meta", Types: []string{"series"}, IDPrefixes: s.metaIDPrefixes()},
 			ManifestResource{Name: "stream", Types: []string{"series"}, IDPrefixes: s.streamIDPrefixes()},
 		},
 		Catalogs: []ManifestCatalog{
 			{
-				Type: "series",
-				ID:   "seriesCatalog",
-				Name: "One Pace",
-				Extra: []ManifestExtra{
-					{Name: "search", IsRequired: false},
-				},
+				Type:  "series",
+				ID:    "seriesCatalog",
+				Name:  "One Pace",
+				Extra: s.catalogExtras(),
 			},
 		},
 		BehaviorHints: ManifestBehaviorHints{
@@ -255,6 +253,57 @@ func (s *Service) Manifest(cfg *security.UserConfig, passwordRequired bool) Mani
 			ConfigurationRequired: passwordRequired && cfg == nil,
 		},
 	}
+}
+
+func (s *Service) metaIDPrefixes() []string {
+	if s.Store != nil {
+		if ids := s.Store.SeriesIDs(); len(ids) > 0 {
+			if !slices.Contains(ids, "onepace") {
+				ids = append(ids, "onepace")
+				slices.Sort(ids)
+			}
+			return ids
+		}
+	}
+	return []string{"onepace"}
+}
+
+func (s *Service) catalogExtras() []ManifestExtra {
+	extra := []ManifestExtra{
+		{Name: "search", IsRequired: false},
+	}
+	if s.Store != nil {
+		genres := s.catalogGenres()
+		if len(genres) > 1 {
+			extra = append(extra, ManifestExtra{
+				Name:       "genre",
+				IsRequired: false,
+				Options:    genres,
+			})
+		}
+	}
+	return extra
+}
+
+func (s *Service) catalogGenres() []string {
+	cat := s.Store.Catalog("")
+	seen := make(map[string]struct{})
+	var genres []string
+	for _, item := range cat.Metas {
+		for _, g := range item.Genres {
+			g = strings.TrimSpace(g)
+			if g == "" {
+				continue
+			}
+			key := strings.ToLower(g)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			genres = append(genres, g)
+		}
+	}
+	return genres
 }
 
 func (s *Service) streamIDPrefixes() []string {
@@ -287,9 +336,19 @@ func (s *Service) Catalog(search string) catalog.CatalogResponse {
 	return s.Store.Catalog(search)
 }
 
+// CatalogFiltered returns the series catalog filtered by optional search query and genre.
+func (s *Service) CatalogFiltered(search, genre string) catalog.CatalogResponse {
+	return *s.Store.CatalogFiltered(search, genre)
+}
+
 // Meta returns the One Pace series metadata and episode list.
 func (s *Service) Meta() catalog.MetaResponse {
 	return s.Store.Meta()
+}
+
+// MetaByID returns the series metadata and episode list for id.
+func (s *Service) MetaByID(id string) (*catalog.MetaResponse, bool) {
+	return s.Store.MetaByID(id)
 }
 
 // Streams builds ordered debrid, Pixeldrain, and/or P2P stream entries for episodeID.

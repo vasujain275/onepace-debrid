@@ -10,6 +10,7 @@ type Index struct {
 // EpisodeEntry holds canonical metadata and playable stream variants for one episode.
 type EpisodeEntry struct {
 	ID            string          `json:"id"`
+	SeriesID      string          `json:"seriesId,omitempty"`
 	Season        int             `json:"season"`
 	Episode       int             `json:"episode"`
 	Arc           string          `json:"arc"`
@@ -17,6 +18,14 @@ type EpisodeEntry struct {
 	AnimeEpisodes string          `json:"animeEpisodes,omitempty"`
 	MangaChapters string          `json:"mangaChapters,omitempty"`
 	Variants      []StreamVariant `json:"variants"`
+}
+
+// EffectiveSeriesID returns SeriesID, defaulting to "onepace" when empty.
+func (e EpisodeEntry) EffectiveSeriesID() string {
+	if e.SeriesID != "" {
+		return e.SeriesID
+	}
+	return "onepace"
 }
 
 // StreamVariant describes one torrent-backed release variant (e.g. regular or extended).
@@ -51,19 +60,20 @@ type CatalogResponse struct {
 
 // CatalogItem is one series entry in CatalogResponse.
 type CatalogItem struct {
-	Type   string   `json:"type"`
-	ID     string   `json:"id"`
-	Name   string   `json:"name"`
-	Poster string   `json:"poster,omitempty"`
-	Genres []string `json:"genres,omitempty"`
+	Type        string   `json:"type"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Poster      string   `json:"poster,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Genres      []string `json:"genres,omitempty"`
 }
 
-// MetaResponse matches Stremio meta/series/onepace.json.
+// MetaResponse matches Stremio meta/series/<id>.json.
 type MetaResponse struct {
 	Meta Meta `json:"meta"`
 }
 
-// Meta contains One Pace series metadata and its episode list.
+// Meta contains series metadata and its episode list.
 type Meta struct {
 	ID          string   `json:"id"`
 	Type        string   `json:"type"`
@@ -80,11 +90,16 @@ type Meta struct {
 
 // Video represents a single episode entry in Stremio Meta.Videos.
 type Video struct {
-	Season    int    `json:"season"`
-	Episode   int    `json:"episode"`
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	Overview  string `json:"overview,omitempty"`
-	Released  string `json:"released,omitempty"`
-	Thumbnail string `json:"thumbnail,omitempty"`
+	Season         int    `json:"season"`
+	Episode        int    `json:"episode"`
+	ID             string `json:"id"`
+	Title          string `json:"title"`
+	Overview       string `json:"overview,omitempty"`
+	Released       string `json:"released,omitempty"`
+	Thumbnail      string `json:"thumbnail,omitempty"`
+	SeasonOverview string `json:"seasonOverview,omitempty"`
+	SeasonPoster   string `json:"seasonPoster,omitempty"`
+	IsSpecial      bool   `json:"isSpecial,omitempty"`
+	IsCoverStory   bool   `json:"isCoverStory,omitempty"`
+	Unreleased     bool   `json:"unreleased,omitempty"`
 }

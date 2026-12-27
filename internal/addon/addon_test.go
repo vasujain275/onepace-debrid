@@ -1481,3 +1481,173 @@ func TestPixeldrainStreamsAndModes(t *testing.T) {
 		}
 	}
 }
+
+func TestMultiSeriesAddonRoutingAndManifest(t *testing.T) {
+	e := newTestEnv(t, "", "https://addon.example", "", false, 60)
+
+	catJSON, _ := json.Marshal(catalog.CatalogResponse{
+		Metas: []catalog.CatalogItem{
+			{Type: "series", ID: "onepace", Name: "One Pace", Genres: []string{"One Pace"}},
+			{Type: "series", ID: "muhnpace", Name: "Muhn Pace", Genres: []string{"Alternative Edits"}},
+			{Type: "series", ID: "onigashima", Name: "Onigashima Paced", Genres: []string{"Alternative Edits"}},
+			{Type: "series", ID: "kumashaved", Name: "Shaved Egghead & Kuma Cut", Genres: []string{"Alternative Edits"}},
+		},
+	})
+	onePaceMeta, _ := json.Marshal(catalog.MetaResponse{
+		Meta: catalog.Meta{
+			ID:     "onepace",
+			Type:   "series",
+			Name:   "One Pace",
+			Videos: []catalog.Video{{Season: 0, Episode: 1, ID: "SPEC_1", Title: "Special 1", IsSpecial: true}},
+		},
+	})
+	muhnMeta, _ := json.Marshal(catalog.MetaResponse{
+		Meta: catalog.Meta{
+			ID:     "muhnpace",
+			Type:   "series",
+			Name:   "Muhn Pace",
+			Videos: []catalog.Video{{Season: 1, Episode: 1, ID: "MUHN_1", Title: "Muhn Ep 1"}},
+		},
+	})
+	onigMeta, _ := json.Marshal(catalog.MetaResponse{
+		Meta: catalog.Meta{
+			ID:     "onigashima",
+			Type:   "series",
+			Name:   "Onigashima Paced",
+			Videos: []catalog.Video{{Season: 1, Episode: 1, ID: "ONIG_1", Title: "Onigashima 1"}},
+		},
+	})
+	kumaMeta, _ := json.Marshal(catalog.MetaResponse{
+		Meta: catalog.Meta{
+			ID:     "kumashaved",
+			Type:   "series",
+			Name:   "Shaved Egghead & Kuma Cut",
+			Videos: []catalog.Video{{Season: 1, Episode: 1, ID: "KUMA_1", Title: "Kuma Cut 1"}},
+		},
+	})
+	idxJSON, _ := json.Marshal(catalog.Index{
+		SchemaVersion: 1,
+		GeneratedAt:   "2026-01-01T00:00:00Z",
+		Episodes: map[string]catalog.EpisodeEntry{
+			"RO_1":   {ID: "RO_1", Season: 1, Episode: 1, Arc: "Romance Dawn", Title: "RD 1"},
+			"SPEC_1": {ID: "SPEC_1", Season: 0, Episode: 1, Arc: "Specials", Title: "Special 1"},
+			"COV_1":  {ID: "COV_1", Season: 7, Episode: 2, Arc: "Cover Stories", Title: "[Cover Story] Buggy"},
+			"MUHN_1": {ID: "MUHN_1", SeriesID: "muhnpace", Season: 1, Episode: 1, Arc: "Romance Dawn", Title: "Muhn Ep 1"},
+			"ONIG_1": {ID: "ONIG_1", SeriesID: "onigashima", Season: 1, Episode: 1, Arc: "Wano", Title: "Onigashima 1"},
+			"KUMA_1": {ID: "KUMA_1", SeriesID: "kumashaved", Season: 1, Episode: 1, Arc: "Egghead", Title: "Kuma Cut 1"},
+		},
+	})
+
+	err := e.store.LoadBytesMulti(catJSON, map[string][]byte{
+		"onepace":    onePaceMeta,
+		"muhnpace":   muhnMeta,
+		"onigashima": onigMeta,
+		"kumashaved": kumaMeta,
+	}, idxJSON)
+	if err != nil {
+		t.Fatalf("LoadBytesMulti: %v", err)
+	}
+
+	// 1. Dynamic manifest check: meta.IDPrefixes, genre extra Options, streamIDPrefixes.
+	rr := doReq(e.router, http.MethodGet, "/manifest.json", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("manifest status = %d", rr.Code)
+	}
+	var m addon.Manifest
+	if err := json.Unmarshal(rr.Body.Bytes(), &m); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
+	if len(m.Catalogs) != 1 || len(m.Catalogs[0].Extra) != 2 {
+		t.Fatalf("unexpected catalog extras: %+v", m.Catalogs)
+	}
+	if m.Catalogs[0].Extra[0].Name != "search" || m.Catalogs[0].Extra[1].Name != "genre" {
+		t.Fatalf("expected search + genre extras, got %+v", m.Catalogs[0].Extra)
+	}
+	if !slices.Equal(m.Catalogs[0].Extra[1].Options, []string{"One Pace", "Alternative Edits"}) {
+		t.Fatalf("genre options = %v, want [One Pace Alternative Edits]", m.Catalogs[0].Extra[1].Options)
+	}
+
+	resBytes, _ := json.Marshal(m.Resources)
+	var rawRes []json.RawMessage
+	_ = json.Unmarshal(resBytes, &rawRes)
+	var gotMeta, gotStream addon.ManifestResource
+	for _, rm := range rawRes {
+		var r addon.ManifestResource
+		if json.Unmarshal(rm, &r) == nil {
+			switch r.Name {
+			case "meta":
+				gotMeta = r
+			case "stream":
+				gotStream = r
+			}
+		}
+	}
+	wantMetaPrefixes := []string{"kumashaved", "muhnpace", "onepace", "onigashima"}
+	if !slices.Equal(gotMeta.IDPrefixes, wantMetaPrefixes) {
+		t.Fatalf("meta.IDPrefixes = %v, want %v", gotMeta.IDPrefixes, wantMetaPrefixes)
+	}
+	wantStreamPrefixes := []string{"COV_", "KUMA_", "MUHN_", "ONIG_", "RO_", "SPEC_"}
+	if !slices.Equal(gotStream.IDPrefixes, wantStreamPrefixes) {
+		t.Fatalf("stream.IDPrefixes = %v, want %v", gotStream.IDPrefixes, wantStreamPrefixes)
+	}
+
+	// 2. Genre + search catalog filtering (both keyless and tokenized).
+	tok, err := e.codec.Encode(security.DefaultUserConfig())
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	for _, path := range []string{
+		"/catalog/series/seriesCatalog/genre=Alternative%20Edits.json",
+		"/c/" + tok + "/catalog/series/seriesCatalog/genre=Alternative%20Edits.json",
+	} {
+		rr = doReq(e.router, http.MethodGet, path, nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d", path, rr.Code)
+		}
+		var cat catalog.CatalogResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &cat); err != nil {
+			t.Fatalf("decode catalog: %v", err)
+		}
+		if len(cat.Metas) != 3 {
+			t.Fatalf("GET %s len(metas) = %d, want 3: %+v", path, len(cat.Metas), cat.Metas)
+		}
+	}
+
+	rr = doReq(e.router, http.MethodGet, "/catalog/series/seriesCatalog/genre=Alternative%20Edits&search=muhn.json", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("combined filter status = %d", rr.Code)
+	}
+	var filtered catalog.CatalogResponse
+	_ = json.Unmarshal(rr.Body.Bytes(), &filtered)
+	if len(filtered.Metas) != 1 || filtered.Metas[0].ID != "muhnpace" {
+		t.Fatalf("combined filter got %+v, want [muhnpace]", filtered.Metas)
+	}
+
+	// 3. /meta/series/{id} routing (200 for known edits, 404 for unknown / unsafe).
+	for _, tc := range []struct {
+		path     string
+		wantCode int
+		wantID   string
+	}{
+		{"/meta/series/onepace.json", http.StatusOK, "onepace"},
+		{"/meta/series/muhnpace.json", http.StatusOK, "muhnpace"},
+		{"/c/" + tok + "/meta/series/onigashima.json", http.StatusOK, "onigashima"},
+		{"/meta/series/unknown.json", http.StatusNotFound, ""},
+		{"/c/" + tok + "/meta/series/unknown.json", http.StatusNotFound, ""},
+		{"/meta/series/bad.id.json", http.StatusNotFound, ""},
+	} {
+		rr = doReq(e.router, http.MethodGet, tc.path, nil)
+		if rr.Code != tc.wantCode {
+			t.Fatalf("GET %s status = %d, want %d (body=%s)", tc.path, rr.Code, tc.wantCode, rr.Body.String())
+		}
+		if tc.wantCode == http.StatusOK {
+			var mr catalog.MetaResponse
+			if err := json.Unmarshal(rr.Body.Bytes(), &mr); err != nil {
+				t.Fatalf("decode meta %s: %v", tc.path, err)
+			}
+			if mr.Meta.ID != tc.wantID {
+				t.Fatalf("GET %s Meta.ID = %q, want %q", tc.path, mr.Meta.ID, tc.wantID)
+			}
+		}
+	}
+}

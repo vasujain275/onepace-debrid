@@ -291,3 +291,120 @@ func TestRemoteSyncConcurrentAndStartCancel(t *testing.T) {
 		t.Fatal("Start() did not exit promptly after context cancel")
 	}
 }
+
+func TestRemoteSyncMultiSeriesIncrementalAndSeeding(t *testing.T) {
+	rf := newRemoteFixture("Romance Dawn 01", `"etag-m1"`)
+	muhnBytes, _ := json.Marshal(MetaResponse{
+		Meta: Meta{
+			ID:     "muhnpace",
+			Type:   "series",
+			Name:   "Muhn Pace",
+			Videos: []Video{{Season: 1, Episode: 1, ID: "MUHN_1", Title: "Muhn 01"}},
+		},
+	})
+	rf.files["meta/series/muhnpace.json"] = muhnBytes
+	rf.rebuildManifest(2)
+
+	srv := rf.server(t)
+	cacheDir := t.TempDir()
+	store := NewStore()
+	rs := NewRemoteSyncer(srv.URL, cacheDir, store, nil)
+
+	// 1. Initial sync downloads all 4 files (3 core + meta/series/muhnpace.json).
+	updated, err := rs.Sync(context.Background())
+	if err != nil || !updated {
+		t.Fatalf("initial multi-series Sync() = (%v, %v), want (true, nil)", updated, err)
+	}
+	if got := rf.fileHits.Load(); got != 4 {
+		t.Fatalf("initial fileHits = %d, want 4", got)
+	}
+	if m, ok := store.MetaByID("muhnpace"); !ok || m.Meta.Name != "Muhn Pace" {
+		t.Fatalf("MetaByID(muhnpace) = (%#v, %v)", m, ok)
+	}
+	if _, err := os.Stat(filepath.Join(cacheDir, "meta", "series", "muhnpace.json")); err != nil {
+		t.Fatalf("expected cached muhnpace.json: %v", err)
+	}
+
+	// 2. Incremental sync: change ONLY meta/series/muhnpace.json and ETag -> only 1 file fetched!
+	rf.mu.Lock()
+	muhnV2Bytes, _ := json.Marshal(MetaResponse{
+		Meta: Meta{
+			ID:     "muhnpace",
+			Type:   "series",
+			Name:   "Muhn Pace v2",
+			Videos: []Video{{Season: 1, Episode: 1, ID: "MUHN_1", Title: "Muhn 01"}},
+		},
+	})
+	rf.files["meta/series/muhnpace.json"] = muhnV2Bytes
+	rf.etag = `"etag-m2"`
+	rf.rebuildManifest(2)
+	rf.mu.Unlock()
+
+	updated, err = rs.Sync(context.Background())
+	if err != nil || !updated {
+		t.Fatalf("incremental Sync() = (%v, %v), want (true, nil)", updated, err)
+	}
+	if got := rf.fileHits.Load(); got != 5 {
+		t.Fatalf("incremental fileHits = %d, want 5 (4 + 1 changed file)", got)
+	}
+	if m, ok := store.MetaByID("muhnpace"); !ok || m.Meta.Name != "Muhn Pace v2" {
+		t.Fatalf("updated MetaByID(muhnpace) = (%#v, %v)", m, ok)
+	}
+
+	// 3. Restart simulation: new Store warm-loaded from cacheDir + new RemoteSyncer seeded from cacheDir/version.json.
+	store2 := NewStore()
+	if err := store2.Load(cacheDir); err != nil {
+		t.Fatalf("warm store2.Load(cacheDir) error = %v", err)
+	}
+	hitsBeforeRestartSync := rf.fileHits.Load()
+	rs2 := NewRemoteSyncer(srv.URL, cacheDir, store2, nil)
+	updated, err = rs2.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("post-restart Sync() error = %v", err)
+	}
+	if updated {
+		t.Fatal("post-restart Sync() with identical hashes should return updated=false")
+	}
+	if got := rf.fileHits.Load(); got != hitsBeforeRestartSync {
+		t.Fatalf("post-restart Sync() downloaded %d files, want 0", got-hitsBeforeRestartSync)
+	}
+}
+
+func TestRemoteSyncRejectsPathTraversal(t *testing.T) {
+	for _, badKey := range []string{
+		"meta/series/../secret.json",
+		"meta/series/nested/edit.json",
+		"meta/series/.hidden.json",
+		"meta/series/notjson.txt",
+	} {
+		t.Run(badKey, func(t *testing.T) {
+			rf := newRemoteFixture("Base", `"etag-t1"`)
+			srv := rf.server(t)
+			store := NewStore()
+			rs := NewRemoteSyncer(srv.URL, t.TempDir(), store, nil)
+
+			if _, err := rs.Sync(context.Background()); err != nil {
+				t.Fatalf("initial sync error = %v", err)
+			}
+
+			rf.mu.Lock()
+			rf.etag = `"etag-bad"`
+			var m RemoteManifest
+			_ = json.Unmarshal(rf.manifestBody, &m)
+			m.Files[badKey] = RemoteManifestFile{
+				Path:   badKey,
+				SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				Size:   10,
+			}
+			rf.manifestBody, _ = json.Marshal(m)
+			rf.mu.Unlock()
+
+			if updated, err := rs.Sync(context.Background()); err == nil || updated {
+				t.Fatalf("Sync() with unsafe key %q = (%v, %v), want (false, err)", badKey, updated, err)
+			}
+			if ep, ok := store.Episode("onepace:1:1"); !ok || ep.Title != "Base" {
+				t.Fatalf("previous snapshot lost after path traversal rejection: (%#v, %v)", ep, ok)
+			}
+		})
+	}
+}
