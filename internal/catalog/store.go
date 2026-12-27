@@ -221,6 +221,9 @@ func (s *Store) Meta() MetaResponse {
 // MetaByID returns the loaded series metadata for id. Returned slices are backed
 // by the immutable snapshot and must be treated as read-only.
 func (s *Store) MetaByID(id string) (*MetaResponse, bool) {
+	if !IsValidSeriesID(id) {
+		return nil, false
+	}
 	snap := s.snap.Load()
 	if snap == nil {
 		return nil, false

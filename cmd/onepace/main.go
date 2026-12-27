@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/joho/godotenv"
@@ -71,6 +72,10 @@ func runScrape() error {
 	subtitlesDir := env.GetString("SUBTITLES_DIR", "./scripts/subtitles/main/Release/Final Subs")
 	rssURL := env.GetString("RSS_URL", scraper.DefaultRSSURL)
 	rssEnabled := env.GetBool("RSS_ENABLED", true)
+	releaseWindowDays := env.GetInt("RELEASE_WINDOW_DAYS", scraper.DefaultReleaseWindowDays)
+	if rawWindow, ok := os.LookupEnv("RELEASE_WINDOW_DAYS"); ok && strings.TrimSpace(rawWindow) != "" && releaseWindowDays <= 0 {
+		releaseWindowDays = -1
+	}
 	watchURL := env.GetString("WATCH_URL", scraper.DefaultWatchURL)
 	watchEnabled := env.GetBool("WATCH_ENABLED", true)
 	logLevel := env.GetString("LOG_LEVEL", "info")
@@ -81,23 +86,30 @@ func runScrape() error {
 	defer stop()
 
 	opts := scraper.ScrapeOptions{
-		DataDir:      dataDir,
-		CacheDir:     filepath.Join(dataDir, "cache"),
-		SubtitlesDir: subtitlesDir,
-		ArcsPath:     filepath.Join("config", "arcs.json"),
-		KaiPath:      filepath.Join("config", "kai.json"),
-		RSSEnabled:   rssEnabled,
-		RSSURL:       rssURL,
-		WatchEnabled: watchEnabled,
-		WatchURL:     watchURL,
-		APIKey:       apiKey,
-		Logger:       logger,
+		DataDir:           dataDir,
+		CacheDir:          filepath.Join(dataDir, "cache"),
+		SubtitlesDir:      subtitlesDir,
+		ArcsPath:          filepath.Join("config", "arcs.json"),
+		KaiPath:           filepath.Join("config", "kai.json"),
+		RSSEnabled:        rssEnabled,
+		RSSURL:            rssURL,
+		ReleaseWindowDays: releaseWindowDays,
+		WatchEnabled:      watchEnabled,
+		WatchURL:          watchURL,
+		APIKey:            apiKey,
+		Logger:            logger,
 	}
 	if editsPath := filepath.Join("config", "edits.json"); fileExists(editsPath) {
 		opts.EditsPath = editsPath
 	}
 	if specialsPath := filepath.Join("config", "specials.json"); fileExists(specialsPath) {
 		opts.SpecialsPath = specialsPath
+	}
+	if seasonsPath := filepath.Join("config", "seasons.json"); fileExists(seasonsPath) {
+		opts.SeasonsPath = seasonsPath
+	}
+	if ratingsPath := filepath.Join("config", "ratings.json"); fileExists(ratingsPath) {
+		opts.RatingsPath = ratingsPath
 	}
 
 	_, err = scraper.Run(ctx, opts)

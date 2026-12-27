@@ -82,3 +82,54 @@ func TestTVMazeClientFetchThumbnails(t *testing.T) {
 		})
 	}
 }
+
+func TestTVMazeEpisodeNumberSpecialsGapsAndSeasons(t *testing.T) {
+	t.Run("absolute numbering with specials and gaps", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`[
+				{"season":1,"number":null,"type":"insignificant_special","image":{"original":"https://img/spec0.jpg"}},
+				{"season":1,"number":1,"type":"regular","image":{"original":"https://img/ep1.jpg"}},
+				{"season":1,"number":2,"type":"regular","image":{"original":"https://img/ep2.jpg"}},
+				{"season":1,"number":null,"type":"significant_special","image":{"original":"https://img/spec1.jpg"}},
+				{"season":1,"number":4,"type":"regular","image":{"original":"https://img/ep4.jpg"}},
+				{"season":2,"number":62,"type":"regular","image":{"original":"https://img/ep62.jpg"}}
+			]`))
+		}))
+		defer srv.Close()
+
+		got := NewTVMazeClient(srv.URL, nil).FetchThumbnails(context.Background())
+		want := map[int]string{
+			1:  "https://img/ep1.jpg",
+			2:  "https://img/ep2.jpg",
+			4:  "https://img/ep4.jpg",
+			62: "https://img/ep62.jpg",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("FetchThumbnails() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("season-relative numbering resets across seasons while skipping specials", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`[
+				{"season":1,"number":1,"type":"regular","image":{"original":"https://img/s1e1.jpg"}},
+				{"season":1,"number":2,"type":"regular","image":{"original":"https://img/s1e2.jpg"}},
+				{"season":1,"number":null,"type":"significant_special","image":{"original":"https://img/spec.jpg"}},
+				{"season":2,"number":1,"type":"regular","image":{"original":"https://img/s2e1.jpg"}},
+				{"season":2,"number":2,"type":"regular","image":{"original":"https://img/s2e2.jpg"}}
+			]`))
+		}))
+		defer srv.Close()
+
+		got := NewTVMazeClient(srv.URL, nil).FetchThumbnails(context.Background())
+		want := map[int]string{
+			1: "https://img/s1e1.jpg",
+			2: "https://img/s1e2.jpg",
+			3: "https://img/s2e1.jpg",
+			4: "https://img/s2e2.jpg",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("FetchThumbnails() = %v, want %v", got, want)
+		}
+	})
+}

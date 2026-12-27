@@ -39,17 +39,24 @@ type EpisodeCutKey struct {
 }
 
 type RSSIndex struct {
-	Items        []RSSItem
-	ByInfoHash   map[string]RSSItem
-	ByCRC32      map[string]RSSItem
-	ByEpisodeCut map[EpisodeCutKey]RSSItem
+	Items          []RSSItem
+	ByInfoHash     map[string]RSSItem
+	ByCRC32        map[string]RSSItem
+	ByEpisodeCut   map[EpisodeCutKey]RSSItem
+	OutdatedHashes map[string]bool
+	OutdatedURLs   map[string]bool
+	OutdatedCRC32s map[string]bool
+	OutdatedTagged bool
 }
 
 func NewRSSIndex() *RSSIndex {
 	return &RSSIndex{
-		ByInfoHash:   make(map[string]RSSItem),
-		ByCRC32:      make(map[string]RSSItem),
-		ByEpisodeCut: make(map[EpisodeCutKey]RSSItem),
+		ByInfoHash:     make(map[string]RSSItem),
+		ByCRC32:        make(map[string]RSSItem),
+		ByEpisodeCut:   make(map[EpisodeCutKey]RSSItem),
+		OutdatedHashes: make(map[string]bool),
+		OutdatedURLs:   make(map[string]bool),
+		OutdatedCRC32s: make(map[string]bool),
 	}
 }
 
@@ -70,17 +77,59 @@ func (idx *RSSIndex) LookupByEpisode(infoHash, crc32 string) (RSSItem, bool) {
 	return RSSItem{}, false
 }
 
-func (idx *RSSIndex) LookupExtendedCut(arcTitle string, episodeNum int) (RSSItem, bool) {
+func (idx *RSSIndex) LookupByEpisodeCut(arcTitle string, episodeNum int, cut string) (RSSItem, bool) {
 	if idx == nil {
 		return RSSItem{}, false
 	}
 	key := EpisodeCutKey{
 		Arc:     normalizeArc(arcTitle),
 		Episode: episodeNum,
-		Cut:     "extended",
+		Cut:     strings.ToLower(strings.TrimSpace(cut)),
 	}
 	item, ok := idx.ByEpisodeCut[key]
 	return item, ok
+}
+
+func (idx *RSSIndex) LookupExtendedCut(arcTitle string, episodeNum int) (RSSItem, bool) {
+	return idx.LookupByEpisodeCut(arcTitle, episodeNum, "extended")
+}
+
+func (idx *RSSIndex) LookupRegularCut(arcTitle string, episodeNum int) (RSSItem, bool) {
+	return idx.LookupByEpisodeCut(arcTitle, episodeNum, "regular")
+}
+
+func (idx *RSSIndex) IsOutdatedHash(infoHash string) bool {
+	if idx == nil || len(idx.OutdatedHashes) == 0 {
+		return false
+	}
+	return idx.OutdatedHashes[strings.ToLower(strings.TrimSpace(infoHash))]
+}
+
+func (idx *RSSIndex) IsOutdatedCRC32(crc32 string) bool {
+	if idx == nil || len(idx.OutdatedCRC32s) == 0 {
+		return false
+	}
+	return idx.OutdatedCRC32s[strings.ToUpper(strings.TrimSpace(crc32))]
+}
+
+func (idx *RSSIndex) IsOutdatedURL(rawURL string) bool {
+	if idx == nil || len(idx.OutdatedURLs) == 0 {
+		return false
+	}
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return false
+	}
+	if idx.OutdatedURLs[u] {
+		return true
+	}
+	norm := strings.TrimRight(strings.ToLower(u), "/")
+	for k := range idx.OutdatedURLs {
+		if strings.TrimRight(strings.ToLower(strings.TrimSpace(k)), "/") == norm {
+			return true
+		}
+	}
+	return false
 }
 
 // BatchItems returns all non-outdated batch RSS items with an infoHash.
@@ -95,6 +144,27 @@ func (idx *RSSIndex) BatchItems() []RSSItem {
 		}
 	}
 	return out
+}
+
+// AllBatchItems returns all batch RSS items with an infoHash, ordering
+// non-outdated batches first and sinking outdated batches to the end so
+// legacy CRC32 hashes can still resolve when no fresh batch matches.
+func (idx *RSSIndex) AllBatchItems() []RSSItem {
+	if idx == nil {
+		return nil
+	}
+	var fresh, outdated []RSSItem
+	for _, item := range idx.Items {
+		if !item.IsBatch || strings.TrimSpace(item.InfoHash) == "" {
+			continue
+		}
+		if item.Outdated {
+			outdated = append(outdated, item)
+		} else {
+			fresh = append(fresh, item)
+		}
+	}
+	return append(fresh, outdated...)
 }
 
 type rssFeedXML struct {
@@ -133,6 +203,19 @@ func ParseRSS(data []byte) (*RSSIndex, error) {
 		item := convertRSSItem(raw)
 		idx.Items = append(idx.Items, item)
 		if item.Outdated {
+			idx.OutdatedTagged = true
+			if item.InfoHash != "" {
+				idx.OutdatedHashes[strings.ToLower(strings.TrimSpace(item.InfoHash))] = true
+			}
+			if item.Link != "" {
+				idx.OutdatedURLs[item.Link] = true
+			}
+			if item.TorrentURL != "" {
+				idx.OutdatedURLs[item.TorrentURL] = true
+			}
+			if item.CRC32 != "" {
+				idx.OutdatedCRC32s[strings.ToUpper(strings.TrimSpace(item.CRC32))] = true
+			}
 			continue
 		}
 
@@ -166,31 +249,36 @@ func convertRSSItem(raw rssItemXML) RSSItem {
 	magnetURI := strings.TrimSpace(raw.MagnetURI)
 	infoHash := strings.ToLower(strings.TrimSpace(raw.InfoHash))
 
-	dn, trackers := parseMagnetParams(magnetURI)
+	dn, trackers, magnetHash := parseMagnetParams(magnetURI)
+	if infoHash == "" && magnetHash != "" {
+		infoHash = magnetHash
+	}
+	pub := parsePubDate(raw.PubDate)
 
 	item := RSSItem{
-		Title:      title,
-		Link:       strings.TrimSpace(raw.Link),
-		PubDate:    parsePubDate(raw.PubDate),
-		InfoHash:   infoHash,
-		MagnetURI:  magnetURI,
-		FileName:   chooseFileName(title, torrentFileName),
-		TorrentURL: chooseTorrentURL(raw.Enclosures),
-		Cut:        parseCut(raw.Categories, title),
-		CRC32:      parseCRC32(title, dn, torrentFileName),
-		Trackers:   trackers,
-		Outdated:   hasCategory(raw.Categories, "outdated"),
+		Title:       title,
+		Link:        strings.TrimSpace(raw.Link),
+		PubDate:     pub,
+		PublishedAt: pub,
+		InfoHash:    infoHash,
+		MagnetURI:   magnetURI,
+		FileName:    chooseFileName(title, torrentFileName),
+		TorrentURL:  chooseTorrentURL(raw.Enclosures),
+		Cut:         parseCut(raw.Categories, title),
+		CRC32:       parseCRC32(title, dn, torrentFileName),
+		Trackers:    trackers,
+		Outdated:    hasCategory(raw.Categories, "outdated"),
 	}
 
 	if m := rssTitlePattern.FindStringSubmatch(title); m != nil {
 		arcTitle := strings.TrimSpace(m[1])
-		if m[3] != "" || (!item.Outdated && item.CRC32 == "" && !strings.HasSuffix(strings.ToLower(title), ".mkv")) || strings.HasSuffix(strings.ToLower(arcTitle), " act") {
+		if m[3] != "" || (item.CRC32 == "" && !strings.HasSuffix(strings.ToLower(title), ".mkv")) || strings.HasSuffix(strings.ToLower(arcTitle), " act") {
 			item.IsBatch = true
 		} else if ep, err := strconv.Atoi(m[2]); err == nil {
 			item.ArcTitle = arcTitle
 			item.EpisodeNumber = ep
 		}
-	} else if !item.Outdated && item.CRC32 == "" {
+	} else if item.CRC32 == "" && !strings.HasSuffix(strings.ToLower(title), ".mkv") {
 		item.IsBatch = true
 	}
 
@@ -198,16 +286,26 @@ func convertRSSItem(raw rssItemXML) RSSItem {
 	return item
 }
 
-func parseMagnetParams(magnetURI string) (dn string, trackers []string) {
+func parseMagnetParams(magnetURI string) (dn string, trackers []string, infoHash string) {
 	if magnetURI == "" {
-		return "", nil
+		return "", nil, ""
 	}
 	u, err := url.Parse(magnetURI)
 	if err != nil {
-		return "", nil
+		return "", nil, ""
 	}
 	q := u.Query()
 	dn = strings.TrimSpace(q.Get("dn"))
+	for _, xt := range q["xt"] {
+		const prefix = "urn:btih:"
+		if strings.HasPrefix(strings.ToLower(xt), prefix) {
+			h := strings.ToLower(strings.TrimSpace(xt[len(prefix):]))
+			if len(h) == 40 {
+				infoHash = h
+				break
+			}
+		}
+	}
 
 	seen := make(map[string]struct{})
 	for _, tr := range q["tr"] {
@@ -221,7 +319,7 @@ func parseMagnetParams(magnetURI string) (dn string, trackers []string) {
 		seen[tr] = struct{}{}
 		trackers = append(trackers, tr)
 	}
-	return dn, trackers
+	return dn, trackers, infoHash
 }
 
 func parseCRC32(candidates ...string) string {

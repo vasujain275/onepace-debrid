@@ -206,3 +206,39 @@ func TestLoadOptionalEditAndBuildSeriesCatalog(t *testing.T) {
 		t.Fatalf("expected catalog item description, got %q", cat.Metas[1].Description)
 	}
 }
+
+func TestLoadEditsConfigRejectsDuplicateIDAndMetaIDMismatch(t *testing.T) {
+	dir := t.TempDir()
+	editsPath := filepath.Join(dir, "edits.json")
+	if err := os.WriteFile(editsPath, []byte(`{
+  "edits": [
+    {"id": "onepace", "name": "One Pace", "enabled": true},
+    {"id": "onepace", "name": "Duplicate", "enabled": true}
+  ]
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadEditsConfig(editsPath); err == nil {
+		t.Fatal("expected duplicate series id error from LoadEditsConfig")
+	}
+
+	editInput := filepath.Join(dir, "edits", "muhnpace.json")
+	if err := os.MkdirAll(filepath.Dir(editInput), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(editInput, []byte(`{
+  "meta": {"id": "wrong-id", "name": "Wrong"},
+  "episodes": []
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err := LoadOptionalEdit(dir, EditDefinition{
+		ID:        "muhnpace",
+		Name:      "Muhn Pace",
+		Enabled:   true,
+		InputFile: "edits/muhnpace.json",
+	})
+	if err == nil {
+		t.Fatal("expected meta.id mismatch error from LoadOptionalEdit")
+	}
+}

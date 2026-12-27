@@ -38,6 +38,10 @@ type StreamVariant struct {
 	CRC32          string        `json:"crc32,omitempty"`
 	FileSize       int64         `json:"fileSize,omitempty"`
 	Resolution     string        `json:"resolution,omitempty"`
+	Codec          string        `json:"codec,omitempty"`
+	HDR            string        `json:"hdr,omitempty"`
+	BitDepth       string        `json:"bitDepth,omitempty"`
+	DurationSec    int           `json:"durationSec,omitempty"`
 	AudioTracks    []string      `json:"audioTracks,omitempty"`
 	SubtitleTracks []string      `json:"subtitleTracks,omitempty"`
 	Dubtitles      []string      `json:"dubtitles,omitempty"`
@@ -90,16 +94,17 @@ type Meta struct {
 
 // Video represents a single episode entry in Stremio Meta.Videos.
 type Video struct {
-	Season         int    `json:"season"`
-	Episode        int    `json:"episode"`
-	ID             string `json:"id"`
-	Title          string `json:"title"`
-	Overview       string `json:"overview,omitempty"`
-	Released       string `json:"released,omitempty"`
-	Thumbnail      string `json:"thumbnail,omitempty"`
-	SeasonOverview string `json:"seasonOverview,omitempty"`
-	SeasonPoster   string `json:"seasonPoster,omitempty"`
-	IsSpecial      bool   `json:"isSpecial,omitempty"`
-	IsCoverStory   bool   `json:"isCoverStory,omitempty"`
-	Unreleased     bool   `json:"unreleased,omitempty"`
+	Season         int     `json:"season"`
+	Episode        int     `json:"episode"`
+	ID             string  `json:"id"`
+	Title          string  `json:"title"`
+	Overview       string  `json:"overview,omitempty"`
+	Released       string  `json:"released,omitempty"`
+	Thumbnail      string  `json:"thumbnail,omitempty"`
+	Rating         float64 `json:"rating,omitempty"`
+	SeasonOverview string  `json:"seasonOverview,omitempty"`
+	SeasonPoster   string  `json:"seasonPoster,omitempty"`
+	IsSpecial      bool    `json:"isSpecial,omitempty"`
+	IsCoverStory   bool    `json:"isCoverStory,omitempty"`
+	Unreleased     bool    `json:"unreleased,omitempty"`
 }

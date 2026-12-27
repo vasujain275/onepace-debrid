@@ -531,3 +531,78 @@ func TestParseReleaseDate(t *testing.T) {
 		})
 	}
 }
+
+func TestParseArcEpisodes_UnreleasedForwardTBAWIP(t *testing.T) {
+	resp := &sheetsResponse{
+		Sheets: []sheetData{
+			{
+				Properties: sheetProperties{Title: "Egghead"},
+				Data: []gridData{
+					{
+						RowData: []rowData{
+							// Row 0 -> Released episode
+							{Values: []cellData{
+								{FormattedValue: "Egghead 01"},
+								{FormattedValue: "1058-1059"},
+								{FormattedValue: "1086-1087"},
+								{FormattedValue: "2024-06-01"},
+								{},
+								{FormattedValue: "AABB1122"},
+							}},
+							// Row 1 -> Forward with manga + anime -> Unreleased stub
+							{Values: []cellData{
+								{FormattedValue: "Forward"},
+								{FormattedValue: "1060\u20131061"},
+								{FormattedValue: "1088-1090"},
+								{FormattedValue: "TBA"},
+								{},
+								{},
+							}},
+							// Row 2 -> WIP in title and torrent cell -> Unreleased stub
+							{Values: []cellData{
+								{FormattedValue: "Egghead 03 (WIP)"},
+								{FormattedValue: "1062"},
+								{},
+								{},
+								{},
+								{FormattedValue: "WIP"},
+							}},
+							// Row 3 -> Empty download without Forward/TBA/WIP -> still skipped!
+							{Values: []cellData{
+								{FormattedValue: "Empty Row"},
+								{FormattedValue: "1063"},
+								{FormattedValue: "1091"},
+								{},
+								{},
+								{},
+							}},
+							// Row 4 -> (G8) even with TBA -> still skipped!
+							{Values: []cellData{
+								{FormattedValue: "Filler (G8)"},
+								{FormattedValue: "1064"},
+								{FormattedValue: "1092"},
+								{FormattedValue: "TBA"},
+								{},
+								{},
+							}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	eps := parseArcEpisodes([]string{"Egghead"}, resp, nil)
+	if len(eps) != 3 {
+		t.Fatalf("got %d episodes, want 3: %+v", len(eps), eps)
+	}
+	if eps[0].Unreleased || eps[0].MangaChapters != "1058-1059" {
+		t.Fatalf("unexpected eps[0]: %+v", eps[0])
+	}
+	if !eps[1].Unreleased || eps[1].Number != 2 || eps[1].MangaChapters != "1060-1061" || eps[1].AnimeEpisodes != "1088-1090" {
+		t.Fatalf("unexpected eps[1] Forward stub: %+v", eps[1])
+	}
+	if !eps[2].Unreleased || eps[2].Number != 3 || eps[2].MangaChapters != "1062" || eps[2].AnimeEpisodes != "" {
+		t.Fatalf("unexpected eps[2] WIP stub: %+v", eps[2])
+	}
+}

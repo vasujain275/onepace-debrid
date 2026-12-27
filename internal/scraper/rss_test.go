@@ -460,3 +460,90 @@ func TestRSSExtendedShortAndWanoActBatch(t *testing.T) {
 		t.Errorf("unexpected BatchItems(): %+v", batches)
 	}
 }
+
+func TestRSSOutdatedTrackingAndBatchOrdering(t *testing.T) {
+	feed := `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torrent="http://xmlns.ezrss.it/0.1/">
+  <channel>
+    <item>
+      <title>[One Pace][1-7] Romance Dawn [720p]</title>
+      <link>https://nyaa.si/view/100</link>
+      <pubDate>Mon, 01 Jan 2024 12:00:00 GMT</pubDate>
+      <category>outdated</category>
+      <enclosure type="application/x-bittorrent" url="https://onepace.net/torrents/old-batch.torrent"/>
+      <torrent:infoHash>1111111111111111111111111111111111111111</torrent:infoHash>
+    </item>
+    <item>
+      <title>[One Pace][1-2] Romance Dawn 01 [720p][AAAA1111].mkv</title>
+      <link>https://nyaa.si/view/101</link>
+      <pubDate>Tue, 02 Jan 2024 12:00:00 +0000</pubDate>
+      <category>Outdated</category>
+      <torrent:infoHash>2222222222222222222222222222222222222222</torrent:infoHash>
+    </item>
+    <item>
+      <title>[One Pace][1-7] Romance Dawn [1080p]</title>
+      <link>https://nyaa.si/view/200</link>
+      <pubDate>Wed, 10 Dec 2026 12:00:00 GMT</pubDate>
+      <category>cut/regular</category>
+      <enclosure type="application/x-bittorrent" url="https://onepace.net/torrents/new-batch.torrent"/>
+      <torrent:infoHash>3333333333333333333333333333333333333333</torrent:infoHash>
+    </item>
+    <item>
+      <title>[One Pace][1-2] Romance Dawn 01 [1080p][BBBB2222].mkv</title>
+      <link>https://nyaa.si/view/201</link>
+      <pubDate>Thu, 24 Dec 2026 18:00:00 +0000</pubDate>
+      <category>cut/regular</category>
+      <torrent:infoHash>4444444444444444444444444444444444444444</torrent:infoHash>
+    </item>
+  </channel>
+</rss>`
+
+	idx, err := ParseRSS([]byte(feed))
+	if err != nil {
+		t.Fatalf("ParseRSS() error: %v", err)
+	}
+	if !idx.OutdatedTagged {
+		t.Fatal("expected OutdatedTagged = true")
+	}
+	if !idx.IsOutdatedHash("1111111111111111111111111111111111111111") ||
+		!idx.IsOutdatedHash("2222222222222222222222222222222222222222") {
+		t.Fatalf("expected outdated hashes tracked, got %+v", idx.OutdatedHashes)
+	}
+	if !idx.IsOutdatedURL("https://nyaa.si/view/100") ||
+		!idx.IsOutdatedURL("https://nyaa.si/view/101/") ||
+		!idx.IsOutdatedURL("https://onepace.net/torrents/old-batch.torrent") {
+		t.Fatalf("expected outdated URLs tracked, got %+v", idx.OutdatedURLs)
+	}
+	if !idx.IsOutdatedCRC32("aaaa1111") {
+		t.Fatalf("expected outdated CRC32 tracked, got %+v", idx.OutdatedCRC32s)
+	}
+	if idx.IsOutdatedHash("3333333333333333333333333333333333333333") {
+		t.Fatal("fresh batch hash unexpectedly marked outdated")
+	}
+
+	wantPub := time.Date(2026, time.December, 24, 18, 0, 0, 0, time.UTC)
+	if !idx.Items[3].PublishedAt.Equal(wantPub) {
+		t.Fatalf("Items[3].PublishedAt = %v, want %v", idx.Items[3].PublishedAt, wantPub)
+	}
+
+	// BatchItems still returns only non-outdated batches; AllBatchItems sorts fresh first and sinks outdated.
+	freshOnly := idx.BatchItems()
+	if len(freshOnly) != 1 || freshOnly[0].InfoHash != "3333333333333333333333333333333333333333" {
+		t.Fatalf("BatchItems() = %+v", freshOnly)
+	}
+	allBatches := idx.AllBatchItems()
+	if len(allBatches) != 2 {
+		t.Fatalf("len(AllBatchItems()) = %d, want 2: %+v", len(allBatches), allBatches)
+	}
+	if allBatches[0].Outdated || allBatches[0].InfoHash != "3333333333333333333333333333333333333333" {
+		t.Fatalf("expected non-outdated batch first, got %+v", allBatches[0])
+	}
+	if !allBatches[1].Outdated || allBatches[1].InfoHash != "1111111111111111111111111111111111111111" {
+		t.Fatalf("expected outdated batch sunk to end, got %+v", allBatches[1])
+	}
+
+	freshReg, ok := idx.LookupRegularCut("Romance Dawn", 1)
+	if !ok || freshReg.CRC32 != "BBBB2222" {
+		t.Fatalf("LookupRegularCut() = (%+v, %v), want BBBB2222", freshReg, ok)
+	}
+}

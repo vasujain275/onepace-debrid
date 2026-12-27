@@ -21,8 +21,10 @@ type SheetEpisode struct {
 	Title         string
 	Overview      string
 	AnimeEpisodes string
+	MangaChapters string
 	ReleaseDate   time.Time
 	Download      SheetDownload
+	Unreleased    bool
 }
 
 type EpisodeMetadata struct {
@@ -49,6 +51,7 @@ type RSSItem struct {
 	Title          string
 	Link           string
 	PubDate        time.Time
+	PublishedAt    time.Time
 	InfoHash       string
 	MagnetURI      string
 	FileName       string

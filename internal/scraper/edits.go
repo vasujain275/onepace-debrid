@@ -123,10 +123,15 @@ func LoadEditsConfig(path string) (*EditsConfig, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse edits config %s: %w", path, err)
 	}
+	seen := make(map[string]bool, len(cfg.Edits))
 	for i, ed := range cfg.Edits {
 		if !catalog.IsValidSeriesID(ed.ID) {
 			return nil, fmt.Errorf("parse edits config %s: invalid series id %q at index %d", path, ed.ID, i)
 		}
+		if seen[ed.ID] {
+			return nil, fmt.Errorf("parse edits config %s: duplicate series id %q at index %d", path, ed.ID, i)
+		}
+		seen[ed.ID] = true
 	}
 	return &cfg, nil
 }
@@ -419,6 +424,8 @@ func LoadOptionalEdit(dataDir string, def EditDefinition) (*catalog.MetaResponse
 	meta := ds.Meta
 	if meta.ID == "" {
 		meta.ID = def.ID
+	} else if meta.ID != def.ID {
+		return nil, nil, false, fmt.Errorf("optional edit %s meta.id %q does not match definition id %q", def.ID, meta.ID, def.ID)
 	}
 	if meta.Type == "" {
 		meta.Type = "series"

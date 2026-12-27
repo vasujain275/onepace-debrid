@@ -751,7 +751,11 @@ func formatStreamTitle(ep catalog.EpisodeEntry, v catalog.StreamVariant, extraBa
 	if strings.EqualFold(strings.TrimSpace(v.Variant), "extended") {
 		badges = append(badges, "Extended Cut")
 	}
-	badges = append(badges, extraBadges...)
+	for _, b := range extraBadges {
+		if trimmed := strings.TrimSpace(b); trimmed != "" {
+			badges = append(badges, trimmed)
+		}
+	}
 	if strings.EqualFold(strings.TrimSpace(v.Source), "kai") {
 		badges = append(badges, "One Piece Kai (Hardcoded Sub)")
 	}
@@ -763,6 +767,9 @@ func formatStreamTitle(ep catalog.EpisodeEntry, v catalog.StreamVariant, extraBa
 	if ch := strings.TrimSpace(ep.MangaChapters); ch != "" {
 		meta = append(meta, "Ch. "+ch)
 	}
+	if v.DurationSec > 0 {
+		meta = append(meta, formatDurationSec(v.DurationSec))
+	}
 	if v.FileSize > 0 {
 		meta = append(meta, formatBytes(v.FileSize))
 	}
@@ -770,11 +777,108 @@ func formatStreamTitle(ep catalog.EpisodeEntry, v catalog.StreamVariant, extraBa
 		lines = append(lines, strings.Join(meta, " • "))
 	}
 
+	if tech := formatTechSummary(v); tech != "" {
+		lines = append(lines, tech)
+	}
+
 	if fn := strings.TrimSpace(v.FileName); fn != "" {
 		lines = append(lines, fn)
 	}
 
 	return strings.Join(lines, "\n")
+}
+
+func formatTechSummary(v catalog.StreamVariant) string {
+	var parts []string
+
+	var videoSpecs []string
+	if c := strings.TrimSpace(v.Codec); c != "" {
+		videoSpecs = append(videoSpecs, c)
+	}
+	if bd := strings.TrimSpace(v.BitDepth); bd != "" {
+		videoSpecs = append(videoSpecs, bd)
+	}
+	if hdr := strings.TrimSpace(v.HDR); hdr != "" {
+		videoSpecs = append(videoSpecs, hdr)
+	}
+	if len(videoSpecs) > 0 {
+		parts = append(parts, strings.Join(videoSpecs, " "))
+	}
+
+	if audio := formatLangCodes(v.AudioTracks); len(audio) > 0 {
+		parts = append(parts, strings.Join(audio, "/")+" Audio")
+	}
+
+	if subs := formatSubtitleSummary(v); subs != "" {
+		parts = append(parts, subs)
+	}
+
+	return strings.Join(parts, " • ")
+}
+
+func formatLangCodes(langs []string) []string {
+	if len(langs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(langs))
+	out := make([]string, 0, len(langs))
+	for _, raw := range langs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		formatted := trimmed
+		if len(trimmed) <= 3 {
+			formatted = strings.ToUpper(trimmed)
+		}
+		key := strings.ToLower(formatted)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, formatted)
+	}
+	return out
+}
+
+func formatSubtitleSummary(v catalog.StreamVariant) string {
+	langs := formatLangCodes(v.SubtitleTracks)
+	if len(langs) == 0 && len(v.Subtitles) > 0 {
+		raw := make([]string, 0, len(v.Subtitles))
+		for _, s := range v.Subtitles {
+			if l := strings.TrimSpace(s.Lang); l != "" {
+				raw = append(raw, l)
+			}
+		}
+		langs = formatLangCodes(raw)
+	}
+	n := len(langs)
+	if n == 0 {
+		return ""
+	}
+	if n == 1 {
+		return fmt.Sprintf("1 Sub (%s)", langs[0])
+	}
+	if n <= 3 {
+		return fmt.Sprintf("%d Subs (%s)", n, strings.Join(langs, "/"))
+	}
+	return fmt.Sprintf("%d Subs", n)
+}
+
+func formatDurationSec(sec int) string {
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	mins := sec / 60
+	if mins < 60 {
+		return fmt.Sprintf("%dm", mins)
+	}
+	hours := mins / 60
+	rem := mins % 60
+	if rem == 0 {
+		return fmt.Sprintf("%dh", hours)
+	}
+	return fmt.Sprintf("%dh %02dm", hours, rem)
 }
 
 func hasDualAudio(tracks []string) bool {

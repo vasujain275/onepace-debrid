@@ -46,14 +46,20 @@ func NewTVMazeClient(episodesURL string, logger *slog.Logger) *TVMazeClient {
 }
 
 type tvmazeEpisode struct {
-	Image *struct {
+	Season int    `json:"season"`
+	Number *int   `json:"number"`
+	Type   string `json:"type"`
+	Image  *struct {
 		Medium   string `json:"medium"`
 		Original string `json:"original"`
 	} `json:"image"`
 }
 
-// FetchThumbnails fetches the TVMaze episode list and maps 1-based episode
+// FetchThumbnails fetches the TVMaze episode list and maps 1-based anime episode
 // numbers to thumbnail URLs (preferring image.original over image.medium).
+// Regular episodes are mapped using TVMaze's episode number (handling specials
+// with null/special types, episode gaps, and season-relative numbering safely),
+// falling back to 1-based slice order only when no episode numbers exist.
 // Errors never fail a scrape; failures log a warning and return an empty map.
 func (c *TVMazeClient) FetchThumbnails(ctx context.Context) map[int]string {
 	logger := c.Logger
@@ -103,18 +109,79 @@ func (c *TVMazeClient) FetchThumbnails(ctx context.Context) map[int]string {
 		return map[int]string{}
 	}
 
+	return mapTVMazeThumbnails(eps)
+}
+
+func mapTVMazeThumbnails(eps []tvmazeEpisode) map[int]string {
 	out := make(map[int]string, len(eps))
-	for i, ep := range eps {
-		if ep.Image == nil {
+	hasAnyNumber := false
+	for _, ep := range eps {
+		if ep.Number != nil && *ep.Number > 0 {
+			hasAnyNumber = true
+			break
+		}
+	}
+
+	if !hasAnyNumber {
+		for i, ep := range eps {
+			if isTVMazeSpecial(ep, false) {
+				continue
+			}
+			if imgURL := pickTVMazeImage(ep); imgURL != "" {
+				out[i+1] = imgURL
+			}
+		}
+		return out
+	}
+
+	seasonOffset := 0
+	prevSeason := 0
+	maxAbsEp := 0
+	for _, ep := range eps {
+		if isTVMazeSpecial(ep, true) {
 			continue
 		}
-		imgURL := strings.TrimSpace(ep.Image.Original)
-		if imgURL == "" {
-			imgURL = strings.TrimSpace(ep.Image.Medium)
+		if ep.Number == nil || *ep.Number <= 0 {
+			continue
 		}
-		if imgURL != "" {
-			out[i+1] = imgURL
+		num := *ep.Number
+		if ep.Season > 0 && prevSeason > 0 && ep.Season > prevSeason && seasonOffset+num <= maxAbsEp {
+			// TVMaze season-relative numbering reset at the start of a new season.
+			seasonOffset = maxAbsEp
+		}
+		absEp := seasonOffset + num
+		if ep.Season > 0 {
+			prevSeason = ep.Season
+		}
+		if absEp > maxAbsEp {
+			maxAbsEp = absEp
+		}
+		if imgURL := pickTVMazeImage(ep); imgURL != "" {
+			if _, exists := out[absEp]; !exists {
+				out[absEp] = imgURL
+			}
 		}
 	}
 	return out
+}
+
+func isTVMazeSpecial(ep tvmazeEpisode, hasNumbers bool) bool {
+	if typ := strings.TrimSpace(ep.Type); typ != "" && !strings.EqualFold(typ, "regular") {
+		return true
+	}
+	if hasNumbers && ep.Number == nil {
+		return true
+	}
+	return false
+}
+
+func pickTVMazeImage(ep tvmazeEpisode) string {
+	if ep.Image == nil {
+		return ""
+	}
+	imgURL := strings.TrimSpace(ep.Image.Original)
+	if imgURL == "" {
+		imgURL = strings.TrimSpace(ep.Image.Medium)
+	}
+	return imgURL
 }

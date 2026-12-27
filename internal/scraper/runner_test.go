@@ -1107,3 +1107,724 @@ func TestRunDuplicateEpisodeIDAcrossEditsFails(t *testing.T) {
 		t.Fatalf("expected duplicate episode id error across edits, got %v", err)
 	}
 }
+
+func TestRunPhase3SmartScraperAndMetadata(t *testing.T) {
+	t.Run("fresh RSS replaces outdated sheet row and outdated batches sink after fresh batches", func(t *testing.T) {
+		tmp := t.TempDir()
+		dataDir := filepath.Join(tmp, "out")
+		arcsPath, kaiPath := writeTestConfigs(t, tmp, KaiDataset{})
+
+		const (
+			hashOldRO1   = "1111111111111111111111111111111111111111"
+			hashFreshRO1 = "2222222222222222222222222222222222222222"
+			hashOldBatch = "3333333333333333333333333333333333333333"
+			hashNewBatch = "4444444444444444444444444444444444444444"
+		)
+
+		rssXML := `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torrent="http://xmlns.ezrss.it/0.1/">
+  <channel>
+    <item>
+      <title>[One Pace][1-2] Romance Dawn 01 [720p][DEAD1111].mkv</title>
+      <link>https://nyaa.example/view/old1</link>
+      <pubDate>Mon, 01 Jan 2024 12:00:00 GMT</pubDate>
+      <category>outdated</category>
+      <torrent:infoHash>` + hashOldRO1 + `</torrent:infoHash>
+    </item>
+    <item>
+      <title>[One Pace][1-2] Romance Dawn 01 [1080p][H.265][10bit][HDR10][BEEF1111].mkv</title>
+      <link>https://onepace.example/watch/ro1</link>
+      <pubDate>Sun, 20 Dec 2026 12:00:00 GMT</pubDate>
+      <category>cut/regular</category>
+      <enclosure type="application/x-bittorrent" url="https://rss.example/fresh-ro1.torrent"/>
+      <torrent:infoHash>` + hashFreshRO1 + `</torrent:infoHash>
+      <description><![CDATA[<dl><dt>Audio tracks</dt><dd>en, ja</dd><dt>Subtitle tracks</dt><dd>en, fr</dd></dl>]]></description>
+    </item>
+    <item>
+      <title>[One Pace][5-8] Orange Town [720p]</title>
+      <category>outdated</category>
+      <enclosure type="application/x-bittorrent" url="https://rss.example/old-batch.torrent"/>
+      <torrent:infoHash>` + hashOldBatch + `</torrent:infoHash>
+    </item>
+    <item>
+      <title>[One Pace][5-8] Orange Town [1080p]</title>
+      <category>cut/regular</category>
+      <enclosure type="application/x-bittorrent" url="https://rss.example/new-batch.torrent"/>
+      <torrent:infoHash>` + hashNewBatch + `</torrent:infoHash>
+    </item>
+  </channel>
+</rss>`
+		rssIdx, err := ParseRSS([]byte(rssXML))
+		if err != nil {
+			t.Fatalf("ParseRSS: %v", err)
+		}
+
+		fixedNow := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+		summary, err := Run(context.Background(), ScrapeOptions{
+			DataDir:    dataDir,
+			ArcsPath:   arcsPath,
+			KaiPath:    kaiPath,
+			RSSEnabled: true,
+			Now:        func() time.Time { return fixedNow },
+			RSS:        &fakeRSS{idx: rssIdx},
+			Sheets: &fakeSheets{
+				episodes: []SheetEpisode{
+					// Points to outdated Nyaa URL & outdated CRC32 -> must prefer fresh RSS item!
+					{
+						Arc:           "Romance Dawn",
+						Number:        1,
+						Title:         "Romance Dawn 01",
+						AnimeEpisodes: "1-2",
+						Download:      SheetDownload{CRC32: "DEAD1111", NyaaURL: "https://nyaa.example/view/old1"},
+					},
+					// Exists in BOTH old and new batch -> must resolve from non-outdated batch first!
+					{
+						Arc:           "Orange Town",
+						Number:        1,
+						Title:         "Orange Town 01",
+						AnimeEpisodes: "5",
+						Download:      SheetDownload{CRC32: "BBBB5555"},
+					},
+					// Legacy CRC32 only inside outdated batch -> still resolves because outdated batch is sunk, not deleted!
+					{
+						Arc:           "Orange Town",
+						Number:        2,
+						Title:         "Orange Town 02 Legacy",
+						AnimeEpisodes: "6",
+						Download:      SheetDownload{CRC32: "CAFE6666"},
+					},
+				},
+			},
+			Nyaa: &fakeNyaa{
+				resolved: map[string]struct{ id, hash string }{
+					"https://nyaa.example/view/old1": {id: "old1", hash: hashOldRO1},
+				},
+			},
+			Torrents: &fakeTorrents{
+				byHash: map[string]*TorrentInfo{
+					hashFreshRO1: {
+						InfoHash: hashFreshRO1,
+						Files:    []TorrentFile{{Index: 0, Name: "[One Pace][1-2] Romance Dawn 01 [1080p][H.265][10bit][HDR10][BEEF1111].mkv", Size: 222}},
+					},
+					hashNewBatch: {
+						InfoHash: hashNewBatch,
+						Files:    []TorrentFile{{Index: 0, Name: "[One Pace][5] Orange Town 01 [1080p][BBBB5555].mkv", Size: 333}},
+					},
+					hashOldBatch: {
+						InfoHash: hashOldBatch,
+						Files: []TorrentFile{
+							{Index: 0, Name: "[One Pace][5] Orange Town 01 [720p][BBBB5555].mkv", Size: 111},
+							{Index: 1, Name: "[One Pace][6] Orange Town 02 [720p][CAFE6666].mkv", Size: 122},
+						},
+					},
+				},
+			},
+			Subtitles: &fakeSubtitles{},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if summary.OnePaceEpisodes != 3 {
+			t.Fatalf("OnePaceEpisodes = %d, want 3", summary.OnePaceEpisodes)
+		}
+
+		raw, err := os.ReadFile(filepath.Join(dataDir, "data", "index.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var idx catalog.Index
+		if err := json.Unmarshal(raw, &idx); err != nil {
+			t.Fatal(err)
+		}
+
+		ro1 := idx.Episodes["RO_1"].Variants[0]
+		if ro1.InfoHash != hashFreshRO1 || ro1.CRC32 != "BEEF1111" {
+			t.Fatalf("RO_1 expected fresh RSS hash %s, got %+v", hashFreshRO1, ro1)
+		}
+		if ro1.Codec != "H.265" || ro1.BitDepth != "10bit" || ro1.HDR != "HDR10" || ro1.Resolution != "1080p" {
+			t.Fatalf("RO_1 expected parsed release tags, got %+v", ro1)
+		}
+
+		or1 := idx.Episodes["OR_1"].Variants[0]
+		if or1.InfoHash != hashNewBatch {
+			t.Fatalf("OR_1 expected non-outdated batch %s, got %s", hashNewBatch, or1.InfoHash)
+		}
+		or2 := idx.Episodes["OR_2"].Variants[0]
+		if or2.InfoHash != hashOldBatch {
+			t.Fatalf("OR_2 legacy hash expected outdated batch %s, got %s", hashOldBatch, or2.InfoHash)
+		}
+	})
+
+	t.Run("release-feed-ahead-of-sheet within window, outside window, and replacing older sheet", func(t *testing.T) {
+		tmp := t.TempDir()
+		dataDir := filepath.Join(tmp, "out")
+		arcsPath, kaiPath := writeTestConfigs(t, tmp, KaiDataset{
+			InfoHash: "9999999999999999999999999999999999999999",
+			Episodes: []KaiEpisode{
+				// Covered by ahead-of-sheet RO_3 -> Kai must NOT emit duplicate!
+				{Arc: "Romance Dawn", Title: "Kai Covered By RSS", AnimeEpisodes: "5-6"},
+			},
+		})
+
+		const (
+			hashOldRO1 = "1111111111111111111111111111111111111111"
+			hashNewRO1 = "2222222222222222222222222222222222222222"
+			hashRO3    = "3333333333333333333333333333333333333333"
+			hashTooOld = "4444444444444444444444444444444444444444"
+		)
+
+		fixedNow := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+		rssIdx := NewRSSIndex()
+		rssIdx.Items = []RSSItem{
+			{
+				Title:          "[One Pace][1-2] Romance Dawn 01 [1080p][H.265][10bit][BEEF2222].mkv",
+				PubDate:        fixedNow.Add(-24 * time.Hour),
+				PublishedAt:    fixedNow.Add(-24 * time.Hour),
+				InfoHash:       hashNewRO1,
+				TorrentURL:     "https://rss.example/ro1-v2.torrent",
+				CRC32:          "BEEF2222",
+				Cut:            "regular",
+				ArcTitle:       "Romance Dawn",
+				EpisodeNumber:  1,
+				AnimeEpisodes:  "1-2",
+				MangaChapters:  "1-2",
+				AudioTracks:    []string{"en", "ja"},
+				SubtitleTracks: []string{"en"},
+			},
+			{
+				Title:          "[One Pace][5-6] Romance Dawn 03 [1080p][AV1][CA333333].mkv",
+				PubDate:        fixedNow.Add(-48 * time.Hour),
+				PublishedAt:    fixedNow.Add(-48 * time.Hour),
+				InfoHash:       hashRO3,
+				TorrentURL:     "https://rss.example/ro3.torrent",
+				CRC32:          "CA333333",
+				Cut:            "regular",
+				ArcTitle:       "Romance Dawn",
+				EpisodeNumber:  3,
+				AnimeEpisodes:  "5-6",
+				MangaChapters:  "5-7",
+				AudioTracks:    []string{"ja"},
+				SubtitleTracks: []string{"en", "fr"},
+			},
+			{
+				Title:         "[One Pace][7-8] Romance Dawn 04 [1080p][01D44444].mkv",
+				PubDate:       fixedNow.Add(-10 * 24 * time.Hour), // outside 7-day window!
+				PublishedAt:   fixedNow.Add(-10 * 24 * time.Hour),
+				InfoHash:      hashTooOld,
+				TorrentURL:    "https://rss.example/ro4.torrent",
+				CRC32:         "01D44444",
+				Cut:           "regular",
+				ArcTitle:      "Romance Dawn",
+				EpisodeNumber: 4,
+				AnimeEpisodes: "7-8",
+			},
+		}
+
+		summary, err := Run(context.Background(), ScrapeOptions{
+			DataDir:           dataDir,
+			ArcsPath:          arcsPath,
+			KaiPath:           kaiPath,
+			RSSEnabled:        true,
+			ReleaseWindowDays: 7,
+			Now:               func() time.Time { return fixedNow },
+			RSS:               &fakeRSS{idx: rssIdx},
+			Sheets: &fakeSheets{
+				episodes: []SheetEpisode{
+					{
+						Arc:           "Romance Dawn",
+						Number:        1,
+						Title:         "Romance Dawn 01",
+						AnimeEpisodes: "1-2",
+						ReleaseDate:   fixedNow.Add(-30 * 24 * time.Hour),
+						Download:      SheetDownload{CRC32: "01D11111", NyaaURL: "https://nyaa.example/view/1"},
+					},
+					// Forward stub for RO_3 that must be auto-replaced by RSS release-ahead!
+					{
+						Arc:           "Romance Dawn",
+						Number:        3,
+						Title:         "Forward",
+						AnimeEpisodes: "5-6",
+						MangaChapters: "5-7",
+						Unreleased:    true,
+					},
+				},
+			},
+			Nyaa: &fakeNyaa{
+				resolved: map[string]struct{ id, hash string }{
+					"https://nyaa.example/view/1": {id: "1", hash: hashOldRO1},
+				},
+			},
+			Torrents: &fakeTorrents{
+				byHash: map[string]*TorrentInfo{
+					hashOldRO1: {InfoHash: hashOldRO1, Files: []TorrentFile{{Index: 0, Name: "ro1-old [01D11111].mkv", Size: 100}}},
+					hashNewRO1: {InfoHash: hashNewRO1, Files: []TorrentFile{{Index: 0, Name: "[One Pace][1-2] Romance Dawn 01 [1080p][H.265][10bit][BEEF2222].mkv", Size: 200}}},
+					hashRO3:    {InfoHash: hashRO3, Files: []TorrentFile{{Index: 0, Name: "[One Pace][5-6] Romance Dawn 03 [1080p][AV1][CA333333].mkv", Size: 300}}},
+				},
+			},
+			Watch: &fakeWatch{
+				idx: &WatchIndex{
+					ByCRC32: map[string]WatchEntry{
+						"CA333333": {CRC32: "CA333333", PixeldrainHref: "/go/ro3"},
+					},
+				},
+				pdIDs: map[string]string{"CA333333": "pdRO3"},
+			},
+			Thumbnails: &fakeThumbnails{
+				byEp: map[int]string{5: "https://img.example/ep5.jpg"},
+			},
+			Subtitles: &fakeSubtitles{
+				byID: map[string][]catalog.SubtitleRef{
+					"RO_3": {{ID: "RO_3_eng", Lang: "eng", Path: "static/RO_3_eng.srt"}},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if summary.OnePaceEpisodes != 2 || summary.KaiEpisodes != 0 {
+			t.Fatalf("OnePaceEpisodes=%d KaiEpisodes=%d, want 2 and 0", summary.OnePaceEpisodes, summary.KaiEpisodes)
+		}
+
+		idxRaw, _ := os.ReadFile(filepath.Join(dataDir, "data", "index.json"))
+		var idx catalog.Index
+		_ = json.Unmarshal(idxRaw, &idx)
+		if idx.Episodes["RO_1"].Variants[0].InfoHash != hashNewRO1 {
+			t.Fatalf("expected RO_1 replaced by fresh RSS release, got %+v", idx.Episodes["RO_1"])
+		}
+		ro3, ok := idx.Episodes["RO_3"]
+		if !ok || ro3.Variants[0].InfoHash != hashRO3 || ro3.Variants[0].PixeldrainID != "pdRO3" || ro3.Variants[0].Codec != "AV1" {
+			t.Fatalf("unexpected RSS ahead-of-sheet RO_3: ok=%v entry=%+v", ok, ro3)
+		}
+		if _, exists := idx.Episodes["RO_4"]; exists {
+			t.Fatalf("RO_4 outside ReleaseWindowDays must not be ingested ahead of sheet")
+		}
+
+		metaRaw, _ := os.ReadFile(filepath.Join(dataDir, "meta", "series", "onepace.json"))
+		var meta catalog.MetaResponse
+		_ = json.Unmarshal(metaRaw, &meta)
+		if len(meta.Meta.Videos) != 2 {
+			t.Fatalf("expected 2 videos (Forward RO_3 replaced), got %+v", meta.Meta.Videos)
+		}
+		if meta.Meta.Videos[1].ID != "RO_3" || meta.Meta.Videos[1].Unreleased || meta.Meta.Videos[1].Thumbnail != "https://img.example/ep5.jpg" {
+			t.Fatalf("unexpected RO_3 video after replacing Forward stub: %+v", meta.Meta.Videos[1])
+		}
+	})
+
+	t.Run("unreleased guidance stubs, auto-omit on Kai fill, Nyaa non-fatal fallback, seasons/ratings, and semantic diff", func(t *testing.T) {
+		tmp := t.TempDir()
+		dataDir := filepath.Join(tmp, "out")
+		arcsPath, kaiPath := writeTestConfigs(t, tmp, KaiDataset{
+			InfoHash: "9999999999999999999999999999999999999999",
+			Episodes: []KaiEpisode{
+				// Covers OR_2 Forward stub (anime 7-8) -> OR_2 Forward stub must be omitted!
+				{Arc: "Orange Town", Title: "Kai Covers Forward", AnimeEpisodes: "7-8"},
+			},
+		})
+
+		seasonsPath := filepath.Join(tmp, "seasons.json")
+		if err := os.WriteFile(seasonsPath, []byte(`{
+  "1": {"arc": "Romance Dawn", "overview": "Luffy begins his journey.", "poster": "https://img.example/s1.jpg"}
+}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ratingsPath := filepath.Join(tmp, "ratings.json")
+		if err := os.WriteFile(ratingsPath, []byte(`{
+  "RO_1": 9.1,
+  "5": 8.4
+}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Seed previous data/index.json to test ComputeDiff across runs:
+		// - RO_1 exists with different hash -> Replaced
+		// - STALE_99 does not exist in curr -> Removed
+		// - OR_1 is newly added -> Added
+		prevIndexPath := filepath.Join(dataDir, "data", "index.json")
+		if err := os.MkdirAll(filepath.Dir(prevIndexPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(prevIndexPath, []byte(`{
+  "schemaVersion": 1,
+  "episodes": {
+    "RO_1": {"id":"RO_1","season":1,"episode":1,"variants":[{"variant":"regular","infoHash":"0000000000000000000000000000000000000000"}]},
+    "STALE_99": {"id":"STALE_99","season":1,"episode":99,"variants":[{"variant":"regular","infoHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+  }
+}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		const hashRO1 = "1111111111111111111111111111111111111111"
+		summary, err := Run(context.Background(), ScrapeOptions{
+			DataDir:     dataDir,
+			ArcsPath:    arcsPath,
+			KaiPath:     kaiPath,
+			SeasonsPath: seasonsPath,
+			RatingsPath: ratingsPath,
+			Sheets: &fakeSheets{
+				episodes: []SheetEpisode{
+					{
+						Arc:           "Romance Dawn",
+						Number:        1,
+						Title:         "Romance Dawn 01",
+						AnimeEpisodes: "1-2",
+						Download:      SheetDownload{CRC32: "AAAA1111", NyaaURL: "https://nyaa.example/view/1"},
+					},
+					// Nyaa fails for RO_2 -> must warn and skip instead of aborting scrape!
+					{
+						Arc:           "Romance Dawn",
+						Number:        2,
+						Title:         "Nyaa Broken",
+						AnimeEpisodes: "3-4",
+						Download:      SheetDownload{CRC32: "BBBB2222", NyaaURL: "https://nyaa.example/view/broken"},
+					},
+					// Unreleased stub with manga + anime -> kept!
+					{
+						Arc:           "Romance Dawn",
+						Number:        3,
+						Title:         "Forward",
+						MangaChapters: "8-11",
+						AnimeEpisodes: "5-6",
+						Unreleased:    true,
+					},
+					// Unreleased stub covered by Kai (7-8) -> omitted!
+					{
+						Arc:           "Orange Town",
+						Number:        2,
+						Title:         "TBA",
+						MangaChapters: "12-15",
+						AnimeEpisodes: "7-8",
+						Unreleased:    true,
+					},
+				},
+			},
+			Nyaa: &fakeNyaa{
+				resolved: map[string]struct{ id, hash string }{
+					"https://nyaa.example/view/1": {id: "1", hash: hashRO1},
+					// "broken" intentionally omitted -> returns error
+				},
+			},
+			Torrents: &fakeTorrents{
+				byHash: map[string]*TorrentInfo{
+					hashRO1: {InfoHash: hashRO1, Files: []TorrentFile{{Index: 0, Name: "ro1 [AAAA1111].mkv", Size: 100}}},
+				},
+			},
+			Subtitles: &fakeSubtitles{},
+		})
+		if err != nil {
+			t.Fatalf("expected non-fatal Nyaa error to skip episode instead of aborting: %v", err)
+		}
+		if len(summary.Warnings) == 0 {
+			t.Fatal("expected warning for failed Nyaa URL")
+		}
+		if summary.OnePaceEpisodes != 1 || summary.KaiEpisodes != 1 || summary.Episodes != 2 {
+			t.Fatalf("unexpected counts: %+v", summary)
+		}
+		if summary.Diff.Added != 1 || summary.Diff.Replaced != 1 || summary.Diff.Removed != 1 || summary.Diff.Unreleased != 1 || summary.Diff.KaiCount != 1 {
+			t.Fatalf("unexpected Diff: %+v (%s)", summary.Diff, summary.Diff.String())
+		}
+
+		// Verify index.json does NOT contain an empty-variant entry for unreleased RO_3.
+		idxRaw, _ := os.ReadFile(filepath.Join(dataDir, "data", "index.json"))
+		var idx catalog.Index
+		_ = json.Unmarshal(idxRaw, &idx)
+		if _, exists := idx.Episodes["RO_3"]; exists {
+			t.Fatalf("unreleased RO_3 must not have an index.json entry")
+		}
+
+		// Verify meta videos: RO_1 (S1E1 with season overview/poster & rating 9.1),
+		// RO_3 (S1E3 unreleased guidance & rating 8.4 from anime ep 5), OR_1 (Kai S2E1).
+		metaRaw, _ := os.ReadFile(filepath.Join(dataDir, "meta", "series", "onepace.json"))
+		var meta catalog.MetaResponse
+		_ = json.Unmarshal(metaRaw, &meta)
+		if len(meta.Meta.Videos) != 3 {
+			t.Fatalf("len(Videos) = %d, want 3: %+v", len(meta.Meta.Videos), meta.Meta.Videos)
+		}
+		v0 := meta.Meta.Videos[0]
+		if v0.SeasonOverview != "Luffy begins his journey." || v0.SeasonPoster != "https://img.example/s1.jpg" || v0.Rating != 9.1 {
+			t.Fatalf("unexpected season metadata/rating on first episode: %+v", v0)
+		}
+		v1 := meta.Meta.Videos[1]
+		wantOv := "Not released yet. Continue with manga chapters 8-11 or original anime episodes 5-6."
+		if !v1.Unreleased || v1.Overview != wantOv || v1.Rating != 8.4 || v1.SeasonOverview != "" {
+			t.Fatalf("unexpected unreleased video stub: %+v", v1)
+		}
+	})
+}
+
+func TestComputeDiff(t *testing.T) {
+	prev := map[string]catalog.EpisodeEntry{
+		"RO_1": {ID: "RO_1", Variants: []catalog.StreamVariant{{Variant: "regular", InfoHash: "aaa"}}},
+		"RO_2": {ID: "RO_2", Variants: []catalog.StreamVariant{{Variant: "regular", InfoHash: "bbb"}}},
+		"RO_3": {ID: "RO_3", Variants: []catalog.StreamVariant{{Variant: "regular", InfoHash: "ccc"}}},
+	}
+	curr := map[string]catalog.EpisodeEntry{
+		"RO_1": {ID: "RO_1", Variants: []catalog.StreamVariant{
+			{Variant: "regular", InfoHash: "aaa", PixeldrainID: "pd1", Subtitles: []catalog.SubtitleRef{{Path: "static/ro1.srt"}}},
+			{Variant: "extended", InfoHash: "aaa-ext"},
+		}},
+		"RO_2": {ID: "RO_2", Variants: []catalog.StreamVariant{{Variant: "regular", InfoHash: "bbb-new"}}},
+		"OR_1": {ID: "OR_1", Variants: []catalog.StreamVariant{{Variant: "regular", Source: "kai", InfoHash: "kai1"}}},
+	}
+	videos := []catalog.Video{
+		{ID: "RO_1"},
+		{ID: "RO_4", Unreleased: true},
+	}
+
+	diff := ComputeDiff(prev, curr, videos, DiffExtra{})
+	if diff.Added != 1 || diff.Replaced != 1 || diff.Removed != 1 || diff.ExtendedAdded != 1 ||
+		diff.Unreleased != 1 || diff.KaiCount != 1 || diff.PixeldrainCovered != 1 || diff.SubtitlesCount != 1 {
+		t.Fatalf("unexpected ComputeDiff result: %+v", diff)
+	}
+	if !strings.Contains(diff.String(), "added=1 replaced=1 removed=1 extendedAdded=1 unreleased=1 kai=1 pixeldrain=1 subtitles=1") {
+		t.Fatalf("unexpected diff.String(): %q", diff.String())
+	}
+}
+
+func TestRunPhase3ReviewRegressions(t *testing.T) {
+	t.Run("ExtendedAdded is 0 when prev index already had extended variant", func(t *testing.T) {
+		tmp := t.TempDir()
+		dataDir := filepath.Join(tmp, "out")
+		arcsPath, kaiPath := writeTestConfigs(t, tmp, KaiDataset{})
+
+		const (
+			hashReg = "1111111111111111111111111111111111111111"
+			hashExt = "2222222222222222222222222222222222222222"
+		)
+
+		prevIndexPath := filepath.Join(dataDir, "data", "index.json")
+		if err := os.MkdirAll(filepath.Dir(prevIndexPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(prevIndexPath, []byte(`{
+  "schemaVersion": 1,
+  "episodes": {
+    "RO_1": {
+      "id": "RO_1",
+      "season": 1,
+      "episode": 1,
+      "variants": [
+        {"variant": "regular", "infoHash": "`+hashReg+`"},
+        {"variant": "extended", "infoHash": "`+hashExt+`"}
+      ]
+    }
+  }
+}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		rssIdx := NewRSSIndex()
+		rssIdx.ByEpisodeCut[EpisodeCutKey{Arc: "romance dawn", Episode: 1, Cut: "extended"}] = RSSItem{
+			Title:         "[One Pace][1-2] Romance Dawn 01 Extended Cut [1080p][EEEE2222].mkv",
+			InfoHash:      hashExt,
+			TorrentURL:    "https://rss.example/ro1-ext.torrent",
+			CRC32:         "EEEE2222",
+			Cut:           "extended",
+			ArcTitle:      "Romance Dawn",
+			EpisodeNumber: 1,
+		}
+
+		summary, err := Run(context.Background(), ScrapeOptions{
+			DataDir:    dataDir,
+			ArcsPath:   arcsPath,
+			KaiPath:    kaiPath,
+			RSSEnabled: true,
+			RSS:        &fakeRSS{idx: rssIdx},
+			Sheets: &fakeSheets{
+				episodes: []SheetEpisode{
+					{
+						Arc:           "Romance Dawn",
+						Number:        1,
+						Title:         "Romance Dawn 01",
+						AnimeEpisodes: "1-2",
+						Download:      SheetDownload{CRC32: "AAAA1111", NyaaURL: "https://nyaa.example/view/1"},
+					},
+				},
+			},
+			Nyaa: &fakeNyaa{
+				resolved: map[string]struct{ id, hash string }{
+					"https://nyaa.example/view/1": {id: "1", hash: hashReg},
+				},
+			},
+			Torrents: &fakeTorrents{
+				byHash: map[string]*TorrentInfo{
+					hashReg: {InfoHash: hashReg, Files: []TorrentFile{{Index: 0, Name: "ro1 [AAAA1111].mkv", Size: 100}}},
+					hashExt: {InfoHash: hashExt, Files: []TorrentFile{{Index: 0, Name: "ro1-ext [EEEE2222].mkv", Size: 150}}},
+				},
+			},
+			Subtitles: &fakeSubtitles{},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if summary.ExtendedVariants != 1 {
+			t.Fatalf("ExtendedVariants = %d, want 1", summary.ExtendedVariants)
+		}
+		if summary.Diff.ExtendedAdded != 0 {
+			t.Fatalf("Diff.ExtendedAdded = %d, want 0 when extended variant already existed", summary.Diff.ExtendedAdded)
+		}
+	})
+
+	t.Run("stub fallback on RSS lacking anime nums, same-day date-only sheet protection, and PixeldrainLinked decrement", func(t *testing.T) {
+		tmp := t.TempDir()
+		dataDir := filepath.Join(tmp, "out")
+		arcsPath, kaiPath := writeTestConfigs(t, tmp, KaiDataset{
+			InfoHash: "9999999999999999999999999999999999999999",
+			Episodes: []KaiEpisode{
+				// Covered by RO_2 stub fallback (anime 3-4) -> Kai must NOT emit duplicate!
+				{Arc: "Romance Dawn", Title: "Kai Covered By Stub Fallback", AnimeEpisodes: "3-4"},
+			},
+		})
+
+		const (
+			hashRO1Sheet = "1111111111111111111111111111111111111111"
+			hashRO1RSS   = "2222222222222222222222222222222222222222"
+			hashRO2RSS   = "3333333333333333333333333333333333333333"
+			hashOR1Old   = "4444444444444444444444444444444444444444"
+			hashOR1New   = "5555555555555555555555555555555555555555"
+		)
+
+		fixedNow := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+		// Same calendar day as date-only sheet date 2026-12-26 00:00:00Z -> must NOT overwrite RO_1!
+		sameDayPub := time.Date(2026, 12, 26, 18, 0, 0, 0, time.UTC)
+		newerPub := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+
+		rssIdx := NewRSSIndex()
+		rssIdx.Items = []RSSItem{
+			// Same-day RSS for RO_1 -> must NOT overwrite date-only 2026-12-26 sheet row.
+			{
+				Title:         "[One Pace][1-2] Romance Dawn 01 [1080p][BBBB1111].mkv",
+				PubDate:       sameDayPub,
+				PublishedAt:   sameDayPub,
+				InfoHash:      hashRO1RSS,
+				TorrentURL:    "https://rss.example/ro1-sameday.torrent",
+				CRC32:         "BBBB1111",
+				Cut:           "regular",
+				ArcTitle:      "Romance Dawn",
+				EpisodeNumber: 1,
+			},
+			// Release-ahead RO_2 WITHOUT AnimeEpisodes/MangaChapters -> must inherit from Forward stub RO_2!
+			{
+				Title:         "[One Pace] Romance Dawn 02 [1080p][CCCC2222].mkv",
+				PubDate:       newerPub,
+				PublishedAt:   newerPub,
+				InfoHash:      hashRO2RSS,
+				TorrentURL:    "https://rss.example/ro2.torrent",
+				CRC32:         "CCCC2222",
+				Cut:           "regular",
+				ArcTitle:      "Romance Dawn",
+				EpisodeNumber: 2,
+			},
+			// Newer RSS for OR_1 WITHOUT Pixeldrain -> replaces Pixeldrain-linked sheet row and decrements PixeldrainLinked!
+			{
+				Title:         "[One Pace][5] Orange Town 01 [1080p][DDDD4444].mkv",
+				PubDate:       newerPub,
+				PublishedAt:   newerPub,
+				InfoHash:      hashOR1New,
+				TorrentURL:    "https://rss.example/or1-new.torrent",
+				CRC32:         "DDDD4444",
+				Cut:           "regular",
+				ArcTitle:      "Orange Town",
+				EpisodeNumber: 1,
+			},
+		}
+
+		summary, err := Run(context.Background(), ScrapeOptions{
+			DataDir:           dataDir,
+			ArcsPath:          arcsPath,
+			KaiPath:           kaiPath,
+			RSSEnabled:        true,
+			ReleaseWindowDays: 7,
+			Now:               func() time.Time { return fixedNow },
+			RSS:               &fakeRSS{idx: rssIdx},
+			Sheets: &fakeSheets{
+				episodes: []SheetEpisode{
+					{
+						Arc:           "Romance Dawn",
+						Number:        1,
+						Title:         "Romance Dawn 01",
+						AnimeEpisodes: "1-2",
+						ReleaseDate:   time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC),
+						Download:      SheetDownload{CRC32: "AAAA1111", NyaaURL: "https://nyaa.example/view/ro1"},
+					},
+					{
+						Arc:           "Romance Dawn",
+						Number:        2,
+						Title:         "Forward",
+						AnimeEpisodes: "3-4",
+						MangaChapters: "3-4",
+						Unreleased:    true,
+					},
+					{
+						Arc:           "Orange Town",
+						Number:        1,
+						Title:         "Orange Town 01",
+						AnimeEpisodes: "5",
+						ReleaseDate:   time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC),
+						Download:      SheetDownload{CRC32: "EEEE3333", NyaaURL: "https://nyaa.example/view/or1"},
+					},
+				},
+			},
+			Nyaa: &fakeNyaa{
+				resolved: map[string]struct{ id, hash string }{
+					"https://nyaa.example/view/ro1": {id: "ro1", hash: hashRO1Sheet},
+					"https://nyaa.example/view/or1": {id: "or1", hash: hashOR1Old},
+				},
+			},
+			Torrents: &fakeTorrents{
+				byHash: map[string]*TorrentInfo{
+					hashRO1Sheet: {InfoHash: hashRO1Sheet, Files: []TorrentFile{{Index: 0, Name: "ro1-sheet [AAAA1111].mkv", Size: 100}}},
+					hashRO1RSS:   {InfoHash: hashRO1RSS, Files: []TorrentFile{{Index: 0, Name: "ro1-rss [BBBB1111].mkv", Size: 101}}},
+					hashRO2RSS:   {InfoHash: hashRO2RSS, Files: []TorrentFile{{Index: 0, Name: "ro2-rss [CCCC2222].mkv", Size: 200}}},
+					hashOR1Old:   {InfoHash: hashOR1Old, Files: []TorrentFile{{Index: 0, Name: "or1-old [EEEE3333].mkv", Size: 300}}},
+					hashOR1New:   {InfoHash: hashOR1New, Files: []TorrentFile{{Index: 0, Name: "or1-new [DDDD4444].mkv", Size: 301}}},
+				},
+			},
+			Watch: &fakeWatch{
+				idx: &WatchIndex{
+					ByCRC32: map[string]WatchEntry{
+						"EEEE3333": {CRC32: "EEEE3333", PixeldrainHref: "/go/or1-old"},
+					},
+				},
+				pdIDs: map[string]string{"EEEE3333": "pdOldOR1"},
+			},
+			Thumbnails: &fakeThumbnails{
+				byEp: map[int]string{3: "https://img.example/ep3.jpg"},
+			},
+			Subtitles: &fakeSubtitles{},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if summary.KaiEpisodes != 0 {
+			t.Fatalf("KaiEpisodes = %d, want 0 (stub fallback should mark anime 3-4 covered)", summary.KaiEpisodes)
+		}
+		if summary.PixeldrainLinked != 0 || summary.Diff.PixeldrainCovered != 0 {
+			t.Fatalf("PixeldrainLinked=%d PixeldrainCovered=%d, want both 0 after replacing Pixeldrain-linked variant",
+				summary.PixeldrainLinked, summary.Diff.PixeldrainCovered)
+		}
+
+		idxRaw, _ := os.ReadFile(filepath.Join(dataDir, "data", "index.json"))
+		var idx catalog.Index
+		_ = json.Unmarshal(idxRaw, &idx)
+		if idx.Episodes["RO_1"].Variants[0].InfoHash != hashRO1Sheet {
+			t.Fatalf("same-day RSS entry must not overwrite date-only sheet row; got %s", idx.Episodes["RO_1"].Variants[0].InfoHash)
+		}
+		ro2 := idx.Episodes["RO_2"]
+		if ro2.AnimeEpisodes != "3-4" || ro2.MangaChapters != "3-4" {
+			t.Fatalf("expected RO_2 to inherit stub AnimeEpisodes/MangaChapters, got %+v", ro2)
+		}
+
+		metaRaw, _ := os.ReadFile(filepath.Join(dataDir, "meta", "series", "onepace.json"))
+		var meta catalog.MetaResponse
+		_ = json.Unmarshal(metaRaw, &meta)
+		var foundRO2Thumb string
+		for _, v := range meta.Meta.Videos {
+			if v.ID == "RO_2" {
+				foundRO2Thumb = v.Thumbnail
+			}
+		}
+		if foundRO2Thumb != "https://img.example/ep3.jpg" {
+			t.Fatalf("expected RO_2 thumbnail from stub animeNums fallback, got %q", foundRO2Thumb)
+		}
+	})
+}

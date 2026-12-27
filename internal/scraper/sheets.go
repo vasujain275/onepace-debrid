@@ -24,6 +24,7 @@ const (
 var (
 	reArcStatusSuffix  = regexp.MustCompile(`\s+\((TBR|WIP)\)$`)
 	reG8Episode        = regexp.MustCompile(` \(G8\)$`)
+	reUnreleasedMarker = regexp.MustCompile(`(?i)\b(forward|tba|wip)\b`)
 	reKeyQueryParam    = regexp.MustCompile(`(?i)([?&])key=[^&\s"']+`)
 	releaseDateLayouts = []string{
 		time.RFC3339,
@@ -259,23 +260,56 @@ func parseArcEpisodes(arcTitles []string, resp *sheetsResponse, meta map[string]
 		}
 		for rowIdx, row := range sheet.Data[0].RowData {
 			epNum := rowIdx + 1
-			torrent := cellAt(row.Values, 5)
-			crc32 := strings.ToUpper(strings.TrimSpace(torrent.FormattedValue))
-			hyperlink := strings.TrimSpace(torrent.Hyperlink)
-			if crc32 == "" && hyperlink == "" {
-				continue
-			}
 			title := cellValue(row.Values, 0)
 			if reG8Episode.MatchString(title) {
 				continue
+			}
+
+			torrent := cellAt(row.Values, 5)
+			rawTorrent := strings.TrimSpace(torrent.FormattedValue)
+			crc32 := strings.ToUpper(rawTorrent)
+			hyperlink := strings.TrimSpace(torrent.Hyperlink)
+			mangaChapters := normalizeDashes(cellValue(row.Values, 1))
+			animeEpisodes := normalizeDashes(cellValue(row.Values, 2))
+			releaseDateRaw := cellValue(row.Values, 3)
+			notesRaw := cellValue(row.Values, 4)
+
+			hasDownload := hyperlink != "" || (crc32 != "" && !isUnreleasedMarker(rawTorrent))
+			if !hasDownload {
+				if !hasUnreleasedLabel(title, releaseDateRaw, notesRaw, rawTorrent) || (mangaChapters == "" && animeEpisodes == "") {
+					continue
+				}
+				ep := SheetEpisode{
+					Arc:           arcName,
+					Number:        epNum,
+					Title:         title,
+					AnimeEpisodes: animeEpisodes,
+					MangaChapters: mangaChapters,
+					ReleaseDate:   ParseReleaseDate(releaseDateRaw),
+					Unreleased:    true,
+				}
+				if arcMeta, ok := lookupArcMeta(meta, arcName); ok {
+					if m, ok := arcMeta[epNum]; ok {
+						if m.Title != "" {
+							ep.Title = m.Title
+						}
+						ep.Overview = m.Overview
+					}
+				}
+				episodes = append(episodes, ep)
+				continue
+			}
+			if isUnreleasedMarker(rawTorrent) {
+				crc32 = ""
 			}
 
 			ep := SheetEpisode{
 				Arc:           arcName,
 				Number:        epNum,
 				Title:         title,
-				AnimeEpisodes: cellValue(row.Values, 2),
-				ReleaseDate:   ParseReleaseDate(cellValue(row.Values, 3)),
+				AnimeEpisodes: animeEpisodes,
+				MangaChapters: mangaChapters,
+				ReleaseDate:   ParseReleaseDate(releaseDateRaw),
 				Download: SheetDownload{
 					CRC32:   crc32,
 					NyaaURL: hyperlink,
@@ -293,6 +327,22 @@ func parseArcEpisodes(arcTitles []string, resp *sheetsResponse, meta map[string]
 		}
 	}
 	return episodes
+}
+
+func isUnreleasedMarker(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	return strings.EqualFold(trimmed, "forward") ||
+		strings.EqualFold(trimmed, "tba") ||
+		strings.EqualFold(trimmed, "wip")
+}
+
+func hasUnreleasedLabel(cells ...string) bool {
+	for _, c := range cells {
+		if reUnreleasedMarker.MatchString(c) {
+			return true
+		}
+	}
+	return false
 }
 
 func lookupArcMeta(meta map[string]map[int]EpisodeMetadata, arcName string) (map[int]EpisodeMetadata, bool) {

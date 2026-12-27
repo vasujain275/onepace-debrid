@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vasujain275/onepace-debrid/internal/catalog"
 	"github.com/vasujain275/onepace-debrid/internal/debrid"
 )
 
@@ -100,4 +101,77 @@ func TestTorrentListCacheBoundedEviction(t *testing.T) {
 	if _, ok := c.Get("live-newest", now); !ok {
 		t.Fatal("expected live-newest to remain")
 	}
+}
+
+func TestFormatStreamTitleRicherMetadata(t *testing.T) {
+	ep := catalog.EpisodeEntry{
+		ID:            "RO_1",
+		Title:         "Romance Dawn 01",
+		MangaChapters: "1-2",
+	}
+
+	t.Run("full tech and track summary", func(t *testing.T) {
+		v := catalog.StreamVariant{
+			Variant:        "regular",
+			Source:         "onepace",
+			FileName:       "[One Pace][1-2] Romance Dawn 01 [1080p][HEVC][10bit][HDR10][CAFEBABE].mkv",
+			FileSize:       512 * 1024 * 1024,
+			DurationSec:    1440,
+			Codec:          "H.265",
+			BitDepth:       "10bit",
+			HDR:            "HDR10",
+			AudioTracks:    []string{"en", "ja"},
+			SubtitleTracks: []string{"ar", "de", "en", "es", "fr", "it", "ja", "ko", "pt", "ru", "tr", "zh"},
+		}
+		got := formatStreamTitle(ep, v)
+		wantParts := []string{
+			"Romance Dawn 01",
+			"Dual Audio",
+			"Ch. 1-2 • 24m • 512.0 MB",
+			"H.265 10bit HDR10 • EN/JA Audio • 12 Subs",
+			v.FileName,
+		}
+		for _, want := range wantParts {
+			if !strings.Contains(got, want) {
+				t.Fatalf("formatStreamTitle() missing %q in:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("few subtitle languages listed concisely", func(t *testing.T) {
+		v := catalog.StreamVariant{
+			Codec:          "H.264",
+			BitDepth:       "8bit",
+			AudioTracks:    []string{"ja"},
+			SubtitleTracks: []string{"de", "en", "fr"},
+		}
+		got := formatStreamTitle(ep, v)
+		if !strings.Contains(got, "H.264 8bit • JA Audio • 3 Subs (DE/EN/FR)") {
+			t.Fatalf("unexpected formatStreamTitle():\n%s", got)
+		}
+	})
+
+	t.Run("empty tech fields cleanly omitted", func(t *testing.T) {
+		v := catalog.StreamVariant{
+			FileSize: 100 * 1024 * 1024,
+			FileName: "ep.mkv",
+		}
+		got := formatStreamTitle(ep, v)
+		want := "Romance Dawn 01\nCh. 1-2 • 100.0 MB\nep.mkv"
+		if got != want {
+			t.Fatalf("formatStreamTitle() =\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("empty extraBadges filtered out", func(t *testing.T) {
+		v := catalog.StreamVariant{
+			Variant:  "extended",
+			FileName: "ep.mkv",
+		}
+		got := formatStreamTitle(ep, v, "", "   ", "Direct HTTPS (Pixeldrain)")
+		want := "Romance Dawn 01\nExtended Cut | Direct HTTPS (Pixeldrain)\nCh. 1-2\nep.mkv"
+		if got != want {
+			t.Fatalf("formatStreamTitle() =\n%q\nwant:\n%q", got, want)
+		}
+	})
 }

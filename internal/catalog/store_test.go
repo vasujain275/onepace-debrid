@@ -500,4 +500,11 @@ func TestStoreMultiSeriesAndCatalogFiltered(t *testing.T) {
 	if !errors.Is(err, ErrMissingOnePaceMeta) {
 		t.Fatalf("LoadBytesMulti without onepace error = %v, want ErrMissingOnePaceMeta", err)
 	}
+
+	// MetaByID rejects invalid series IDs.
+	for _, badID := range []string{"", "../etc", "bad/id", "bad.id"} {
+		if _, ok := s.MetaByID(badID); ok {
+			t.Fatalf("MetaByID(%q) = true, want false", badID)
+		}
+	}
 }
