@@ -744,17 +744,33 @@ func TestPlayFlowsAndCoalescingAndSelectFiles(t *testing.T) {
 		}
 	})
 
-	t.Run("unsupported provider returns 400", func(t *testing.T) {
+	t.Run("unsupported provider redirects to provider_error and returns 502 with errors=http", func(t *testing.T) {
 		rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?provider=bogus", nil)
-		if rr.Code != http.StatusBadRequest {
-			t.Fatalf("status = %d, want 400", rr.Code)
+		if rr.Code != http.StatusFound || rr.Header().Get("Location") != "/assets/provider_error.mp4" {
+			t.Fatalf("status=%d loc=%q, want 302 /assets/provider_error.mp4", rr.Code, rr.Header().Get("Location"))
+		}
+		if rr.Header().Get("X-OnePace-Error") != assets.StatusProviderError {
+			t.Fatalf("X-OnePace-Error = %q, want %q", rr.Header().Get("X-OnePace-Error"), assets.StatusProviderError)
+		}
+
+		rrHTTP := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?provider=bogus&errors=http", nil)
+		if rrHTTP.Code != http.StatusBadGateway {
+			t.Fatalf("errors=http status = %d, want 502", rrHTTP.Code)
 		}
 	})
 
-	t.Run("missing variant returns 404", func(t *testing.T) {
+	t.Run("missing variant redirects to not_found and returns 404 with errors=http", func(t *testing.T) {
 		rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=nope", nil)
-		if rr.Code != http.StatusNotFound {
-			t.Fatalf("status = %d, want 404", rr.Code)
+		if rr.Code != http.StatusFound || rr.Header().Get("Location") != "/assets/not_found.mp4" {
+			t.Fatalf("status=%d loc=%q, want 302 /assets/not_found.mp4", rr.Code, rr.Header().Get("Location"))
+		}
+		if rr.Header().Get("X-OnePace-Error") != assets.StatusNotFound {
+			t.Fatalf("X-OnePace-Error = %q, want %q", rr.Header().Get("X-OnePace-Error"), assets.StatusNotFound)
+		}
+
+		rrHTTP := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=nope&errors=http", nil)
+		if rrHTTP.Code != http.StatusNotFound {
+			t.Fatalf("errors=http status = %d, want 404", rrHTTP.Code)
 		}
 	})
 
@@ -1096,11 +1112,22 @@ func TestPlayFlowsAndCoalescingAndSelectFiles(t *testing.T) {
 		for _, bad := range badURLs {
 			e.debrid.dlURL = bad
 			rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=regular", nil)
-			if rr.Code != http.StatusBadGateway {
-				t.Fatalf("url=%q status = %d, want 502", bad, rr.Code)
+			if rr.Code != http.StatusFound || rr.Header().Get("Location") != "/assets/provider_error.mp4" {
+				t.Fatalf("url=%q status=%d loc=%q, want 302 /assets/provider_error.mp4", bad, rr.Code, rr.Header().Get("Location"))
 			}
-			if strings.Contains(rr.Body.String(), apiKey) || rr.Header().Get("Location") != "" {
-				t.Fatalf("url=%q leaked key or location: loc=%q body=%q", bad, rr.Header().Get("Location"), rr.Body.String())
+			if rr.Header().Get("X-OnePace-Error") != assets.StatusProviderError {
+				t.Fatalf("url=%q X-OnePace-Error = %q, want %q", bad, rr.Header().Get("X-OnePace-Error"), assets.StatusProviderError)
+			}
+			if strings.Contains(rr.Body.String(), apiKey) || strings.Contains(rr.Header().Get("Location"), apiKey) {
+				t.Fatalf("url=%q leaked key: loc=%q body=%q", bad, rr.Header().Get("Location"), rr.Body.String())
+			}
+
+			rrHTTP := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=regular&errors=http", nil)
+			if rrHTTP.Code != http.StatusBadGateway {
+				t.Fatalf("url=%q errors=http status = %d, want 502", bad, rrHTTP.Code)
+			}
+			if strings.Contains(rrHTTP.Body.String(), apiKey) || rrHTTP.Header().Get("Location") != "" {
+				t.Fatalf("url=%q errors=http leaked key or location: loc=%q body=%q", bad, rrHTTP.Header().Get("Location"), rrHTTP.Body.String())
 			}
 		}
 	})
@@ -1142,7 +1169,7 @@ func TestPlayFlowsAndCoalescingAndSelectFiles(t *testing.T) {
 		}
 	})
 
-	t.Run("create ErrNotCached returns 404", func(t *testing.T) {
+	t.Run("create ErrNotCached redirects to uncached_disabled and returns 404 with errors=http", func(t *testing.T) {
 		eNC := newTestEnv(t, "pw", "https://addon.example", "", false, 600)
 		tokNC, _ := eNC.codec.Encode(security.UserConfig{
 			Version:       2,
@@ -1153,8 +1180,16 @@ func TestPlayFlowsAndCoalescingAndSelectFiles(t *testing.T) {
 		eNC.debrid.torrents = nil
 		eNC.debrid.createErr = debrid.ErrNotCached
 		rr := doReq(eNC.router, http.MethodGet, "/c/"+tokNC+"/play/onepace:1:1?variant=regular", nil)
-		if rr.Code != http.StatusNotFound {
-			t.Fatalf("status = %d, want 404", rr.Code)
+		if rr.Code != http.StatusFound || rr.Header().Get("Location") != "/assets/uncached_disabled.mp4" {
+			t.Fatalf("status=%d loc=%q, want 302 /assets/uncached_disabled.mp4", rr.Code, rr.Header().Get("Location"))
+		}
+		if rr.Header().Get("X-OnePace-Error") != assets.StatusUncachedDisabled {
+			t.Fatalf("X-OnePace-Error = %q, want %q", rr.Header().Get("X-OnePace-Error"), assets.StatusUncachedDisabled)
+		}
+
+		rrHTTP := doReq(eNC.router, http.MethodGet, "/c/"+tokNC+"/play/onepace:1:1?variant=regular&errors=http", nil)
+		if rrHTTP.Code != http.StatusNotFound {
+			t.Fatalf("errors=http status = %d, want 404", rrHTTP.Code)
 		}
 	})
 
@@ -1162,6 +1197,240 @@ func TestPlayFlowsAndCoalescingAndSelectFiles(t *testing.T) {
 	if strings.Contains(logs, apiKey) || strings.Contains(logs, rdKey) || strings.Contains(logs, tokKey) || strings.Contains(logs, tokKeyless) {
 		t.Fatalf("secret leaked in logs: %s", logs)
 	}
+}
+
+func TestPlayErrorMappingAndNegotiation(t *testing.T) {
+	const apiKey = "tb_err_map_secret_98765"
+
+	cases := []struct {
+		name         string
+		setup        func(*testEnv)
+		targetSuffix string
+		wantClip     string
+		wantHTTPCode int
+		wantErrCode  string
+		wantMsgSub   string
+	}{
+		{
+			name: "ErrNotReady",
+			setup: func(env *testEnv) {
+				env.debrid.torrents = []debrid.TorrentInfo{{ID: "1", Hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+				env.debrid.getResp = &debrid.TorrentInfo{ID: "1", Progress: 0.2, DownloadState: "downloading", Status: debrid.StatusDownloading}
+			},
+			targetSuffix: "/play/onepace:1:1?variant=regular",
+			wantClip:     "caching.mp4",
+			wantHTTPCode: http.StatusAccepted,
+			wantErrCode:  assets.StatusCaching,
+			wantMsgSub:   "still caching",
+		},
+		{
+			name: "ErrUnauthorized",
+			setup: func(env *testEnv) {
+				env.debrid.listErr = debrid.ErrUnauthorized
+			},
+			targetSuffix: "/play/onepace:1:1?variant=regular",
+			wantClip:     "auth_error.mp4",
+			wantHTTPCode: http.StatusUnauthorized,
+			wantErrCode:  assets.StatusAuthError,
+			wantMsgSub:   "API key",
+		},
+		{
+			name: "ErrQuotaExceeded",
+			setup: func(env *testEnv) {
+				env.debrid.listErr = debrid.ErrQuotaExceeded
+			},
+			targetSuffix: "/play/onepace:1:1?variant=regular",
+			wantClip:     "quota_exceeded.mp4",
+			wantHTTPCode: http.StatusPaymentRequired,
+			wantErrCode:  assets.StatusQuotaExceeded,
+			wantMsgSub:   "quota",
+		},
+		{
+			name: "ErrRateLimited",
+			setup: func(env *testEnv) {
+				env.debrid.listErr = debrid.ErrRateLimited
+			},
+			targetSuffix: "/play/onepace:1:1?variant=regular",
+			wantClip:     "rate_limited.mp4",
+			wantHTTPCode: http.StatusTooManyRequests,
+			wantErrCode:  assets.StatusRateLimited,
+			wantMsgSub:   "rate limited",
+		},
+		{
+			name: "ErrNotCached",
+			setup: func(env *testEnv) {
+				env.debrid.createErr = debrid.ErrNotCached
+			},
+			targetSuffix: "/play/onepace:1:1?variant=regular",
+			wantClip:     "uncached_disabled.mp4",
+			wantHTTPCode: http.StatusNotFound,
+			wantErrCode:  assets.StatusUncachedDisabled,
+			wantMsgSub:   "not cached",
+		},
+		{
+			name: "ErrFileNotFound",
+			setup: func(env *testEnv) {
+				env.debrid.createResp = &debrid.TorrentInfo{ID: "9"}
+				env.debrid.getResp = &debrid.TorrentInfo{
+					ID:     "9",
+					Status: debrid.StatusReady,
+					Files:  nil,
+				}
+			},
+			targetSuffix: "/play/onepace:1:1?variant=regular",
+			wantClip:     "not_found.mp4",
+			wantHTTPCode: http.StatusNotFound,
+			wantErrCode:  assets.StatusNotFound,
+			wantMsgSub:   "not found",
+		},
+		{
+			name:         "missing episode",
+			setup:        func(*testEnv) {},
+			targetSuffix: "/play/onepace:99:99?variant=regular",
+			wantClip:     "not_found.mp4",
+			wantHTTPCode: http.StatusNotFound,
+			wantErrCode:  assets.StatusNotFound,
+			wantMsgSub:   "not found",
+		},
+		{
+			name:         "ErrUnsupportedProvider",
+			setup:        func(*testEnv) {},
+			targetSuffix: "/play/onepace:1:1?variant=regular&provider=unknownprov",
+			wantClip:     "provider_error.mp4",
+			wantHTTPCode: http.StatusBadGateway,
+			wantErrCode:  assets.StatusProviderError,
+			wantMsgSub:   "unavailable",
+		},
+		{
+			name: "upstream provider error scrubs secret",
+			setup: func(env *testEnv) {
+				env.debrid.listErr = errors.New("upstream 503 for Bearer " + apiKey)
+			},
+			targetSuffix: "/play/onepace:1:1?variant=regular",
+			wantClip:     "provider_error.mp4",
+			wantHTTPCode: http.StatusBadGateway,
+			wantErrCode:  assets.StatusProviderError,
+			wantMsgSub:   "unavailable",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, "pw", "https://addon.example", "", false, 600)
+			tok, err := env.codec.Encode(security.UserConfig{
+				Version:       2,
+				Providers:     []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: apiKey}},
+				AllowUncached: true,
+				Seed:          security.SeedAuto,
+			})
+			if err != nil {
+				t.Fatalf("encode: %v", err)
+			}
+			tc.setup(env)
+
+			baseTarget := "/c/" + tok + tc.targetSuffix
+
+			// 1. Default video-player / browser behavior -> 302 to /assets/<clip>.
+			rr := doReq(env.router, http.MethodGet, baseTarget, nil)
+			if rr.Code != http.StatusFound {
+				t.Fatalf("default status = %d, want 302 (body=%s)", rr.Code, rr.Body.String())
+			}
+			if gotLoc := rr.Header().Get("Location"); gotLoc != "/assets/"+tc.wantClip {
+				t.Fatalf("Location = %q, want %q", gotLoc, "/assets/"+tc.wantClip)
+			}
+			if gotErr := rr.Header().Get("X-OnePace-Error"); gotErr != tc.wantErrCode {
+				t.Fatalf("X-OnePace-Error = %q, want %q", gotErr, tc.wantErrCode)
+			}
+			if rr.Header().Get("Cache-Control") != "no-store" || rr.Header().Get("Referrer-Policy") != "no-referrer" {
+				t.Fatalf("headers cc=%q rp=%q", rr.Header().Get("Cache-Control"), rr.Header().Get("Referrer-Policy"))
+			}
+
+			// 2. ?errors=http -> exact HTTP status + JSON body.
+			sep := "?"
+			if strings.Contains(baseTarget, "?") {
+				sep = "&"
+			}
+			rrQuery := doReq(env.router, http.MethodGet, baseTarget+sep+"errors=http", nil)
+			if rrQuery.Code != tc.wantHTTPCode {
+				t.Fatalf("?errors=http status = %d, want %d", rrQuery.Code, tc.wantHTTPCode)
+			}
+			if rrQuery.Header().Get("Cache-Control") != "no-store" || rrQuery.Header().Get("Referrer-Policy") != "no-referrer" {
+				t.Fatalf("?errors=http headers cc=%q rp=%q", rrQuery.Header().Get("Cache-Control"), rrQuery.Header().Get("Referrer-Policy"))
+			}
+			var payload map[string]string
+			if err := json.Unmarshal(rrQuery.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("decode JSON: %v (%s)", err, rrQuery.Body.String())
+			}
+			if payload["error"] != tc.wantErrCode || !strings.Contains(payload["message"], tc.wantMsgSub) {
+				t.Fatalf("payload = %+v, want error=%q message~=%q", payload, tc.wantErrCode, tc.wantMsgSub)
+			}
+
+			// 3. Accept: application/json -> exact HTTP status + JSON body.
+			rrAccept := doReq(env.router, http.MethodGet, baseTarget, map[string]string{
+				"Accept": "application/json",
+			})
+			if rrAccept.Code != tc.wantHTTPCode {
+				t.Fatalf("Accept: application/json status = %d, want %d", rrAccept.Code, tc.wantHTTPCode)
+			}
+			var acceptPayload map[string]string
+			if err := json.Unmarshal(rrAccept.Body.Bytes(), &acceptPayload); err != nil {
+				t.Fatalf("decode Accept JSON: %v", err)
+			}
+			if acceptPayload["error"] != tc.wantErrCode {
+				t.Fatalf("acceptPayload = %+v, want error=%q", acceptPayload, tc.wantErrCode)
+			}
+
+			logs := env.logBuf.String()
+			if strings.Contains(logs, apiKey) || strings.Contains(logs, tok) {
+				t.Fatalf("secret leaked in logs: %s", logs)
+			}
+		})
+	}
+
+	e := newTestEnv(t, "pw", "https://addon.example", "", false, 600)
+	tok, err := e.codec.Encode(security.UserConfig{
+		Version:       2,
+		Providers:     []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: apiKey}},
+		AllowUncached: true,
+		Seed:          security.SeedAuto,
+	})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	t.Run("Accept header non-JSON preferences still redirect", func(t *testing.T) {
+		e.debrid.listErr = debrid.ErrUnauthorized
+		for _, accept := range []string{
+			"",
+			"*/*",
+			"video/mp4, */*;q=0.5",
+			"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+			"text/html, application/json;q=0.8",
+			"application/json;q=0",
+		} {
+			rr := doReq(e.router, http.MethodGet, "/c/"+tok+"/play/onepace:1:1?variant=regular", map[string]string{
+				"Accept": accept,
+			})
+			if rr.Code != http.StatusFound || rr.Header().Get("Location") != "/assets/auth_error.mp4" {
+				t.Fatalf("Accept=%q -> status=%d loc=%q, want 302 /assets/auth_error.mp4", accept, rr.Code, rr.Header().Get("Location"))
+			}
+		}
+	})
+
+	t.Run("token auth failure stays 403 and never redirects", func(t *testing.T) {
+		for _, hdrs := range []map[string]string{
+			nil,
+			{"Accept": "application/json"},
+		} {
+			rr := doReq(e.router, http.MethodGet, "/c/bad.token.sig/play/onepace:1:1", hdrs)
+			if rr.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403", rr.Code)
+			}
+			if rr.Header().Get("Location") != "" {
+				t.Fatalf("unexpected Location on 403: %q", rr.Header().Get("Location"))
+			}
+		}
+	})
 }
 
 func TestPlayRateLimit(t *testing.T) {
@@ -1217,7 +1486,7 @@ func TestAdminReloadAndAssets(t *testing.T) {
 		}
 	})
 
-	t.Run("healthz, static, caching asset", func(t *testing.T) {
+	t.Run("healthz, static, status video assets", func(t *testing.T) {
 		e := newTestEnv(t, "", "", "", false, 60)
 
 		rr := doReq(e.router, http.MethodGet, "/healthz", nil)
@@ -1243,18 +1512,55 @@ func TestAdminReloadAndAssets(t *testing.T) {
 			t.Fatalf("traversal status = %d, want 404", rr.Code)
 		}
 
-		rr = doReq(e.router, http.MethodGet, "/assets/caching.mp4", map[string]string{
-			"Range": "bytes=0-15",
-		})
-		if rr.Code != http.StatusPartialContent {
-			t.Fatalf("range status = %d, want 206", rr.Code)
+		for _, name := range assets.StatusVideoNames() {
+			wantBytes, ok := assets.StatusVideo(name)
+			if !ok {
+				t.Fatalf("StatusVideo(%q) missing", name)
+			}
+
+			rrFull := doReq(e.router, http.MethodGet, "/assets/"+name, nil)
+			if rrFull.Code != http.StatusOK {
+				t.Fatalf("GET /assets/%s status = %d, want 200", name, rrFull.Code)
+			}
+			if rrFull.Header().Get("Content-Type") != "video/mp4" {
+				t.Fatalf("/assets/%s content-type = %q, want video/mp4", name, rrFull.Header().Get("Content-Type"))
+			}
+			if rrFull.Header().Get("Access-Control-Allow-Origin") != "*" {
+				t.Fatalf("/assets/%s CORS = %q, want *", name, rrFull.Header().Get("Access-Control-Allow-Origin"))
+			}
+			if rrFull.Header().Get("Cache-Control") != "public, max-age=3600" {
+				t.Fatalf("/assets/%s Cache-Control = %q, want public, max-age=3600", name, rrFull.Header().Get("Cache-Control"))
+			}
+			if !bytes.Equal(rrFull.Body.Bytes(), wantBytes) {
+				t.Fatalf("/assets/%s body mismatch", name)
+			}
+
+			rrRange := doReq(e.router, http.MethodGet, "/assets/"+name, map[string]string{
+				"Range": "bytes=0-15",
+			})
+			if rrRange.Code != http.StatusPartialContent {
+				t.Fatalf("range /assets/%s status = %d, want 206", name, rrRange.Code)
+			}
+			if rrRange.Header().Get("Content-Type") != "video/mp4" {
+				t.Fatalf("range /assets/%s content-type = %q, want video/mp4", name, rrRange.Header().Get("Content-Type"))
+			}
+			body, _ := io.ReadAll(rrRange.Body)
+			if !bytes.Equal(body, wantBytes[:16]) {
+				t.Fatalf("range /assets/%s body mismatch", name)
+			}
 		}
-		if rr.Header().Get("Content-Type") != "video/mp4" {
-			t.Fatalf("content-type = %q, want video/mp4", rr.Header().Get("Content-Type"))
-		}
-		body, _ := io.ReadAll(rr.Body)
-		if !bytes.Equal(body, assets.CachingMP4[:16]) {
-			t.Fatalf("range body mismatch")
+
+		for _, badPath := range []string{
+			"/assets/../secret",
+			"/assets/..%2Fsecret",
+			"/assets/unknown.mp4",
+			"/assets/caching",
+			"/assets/auth_error",
+		} {
+			rrBad := doReq(e.router, http.MethodGet, badPath, nil)
+			if rrBad.Code != http.StatusNotFound {
+				t.Fatalf("GET %s status = %d, want 404", badPath, rrBad.Code)
+			}
 		}
 	})
 }

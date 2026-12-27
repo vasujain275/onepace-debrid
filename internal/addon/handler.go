@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,7 +46,7 @@ func (h *Handler) Mount(r chi.Router) {
 	r.Get("/healthz", h.handleHealth)
 	r.Get("/manifest.json", h.handleKeylessManifest)
 	r.Get("/static/*", h.handleStatic)
-	r.Get("/assets/caching.mp4", h.handleCachingAsset)
+	r.Get("/assets/{name}", h.handleStatusAsset)
 	r.Post("/admin/reload", h.handleAdminReload)
 
 	r.Route("/c/{token}", func(r chi.Router) {
@@ -205,24 +206,34 @@ func (h *Handler) handlePlay(w http.ResponseWriter, r *http.Request) {
 
 	dlURL, err := h.Service.ResolvePlay(r.Context(), episodeID, variant, providerID, cfg, userIP)
 	if err != nil {
-		switch {
-		case errors.Is(err, debrid.ErrNotReady):
-			w.Header().Set("Cache-Control", "no-store")
-			http.Redirect(w, r, "/assets/caching.mp4", http.StatusFound)
-		case errors.Is(err, ErrKeyRequired):
-			writeError(w, http.StatusBadRequest, "debrid api key required")
-		case errors.Is(err, debrid.ErrUnsupportedProvider):
-			writeError(w, http.StatusBadRequest, "unsupported debrid provider")
-		case errors.Is(err, ErrNotFound), errors.Is(err, debrid.ErrNotCached), errors.Is(err, debrid.ErrFileNotFound):
-			writeError(w, http.StatusNotFound, "stream not available")
-		case errors.Is(err, debrid.ErrUnauthorized):
-			writeError(w, http.StatusUnauthorized, "debrid authentication failed")
-		case errors.Is(err, debrid.ErrRateLimited), errors.Is(err, debrid.ErrQuotaExceeded):
-			writeError(w, http.StatusTooManyRequests, "debrid rate limit or quota exceeded")
-		default:
-			h.Service.logger().Error("play resolution failed", "episode", episodeID, "variant", variant, "provider", providerID, "error", scrubConfigSecrets(err.Error(), cfg))
-			writeError(w, http.StatusBadGateway, "upstream debrid error")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+
+		if errors.Is(err, ErrKeyRequired) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error":   "key_required",
+				"message": "debrid api key required",
+			})
+			return
 		}
+
+		clip, statusCode, code, message := statusForPlayError(err)
+		if statusCode >= http.StatusInternalServerError {
+			h.Service.logger().Error("play resolution failed", "episode", episodeID, "variant", variant, "provider", providerID, "error", scrubConfigSecrets(err.Error(), cfg))
+		} else if code != assets.StatusCaching {
+			h.Service.logger().Warn("play resolution error", "episode", episodeID, "variant", variant, "provider", providerID, "code", code, "error", scrubConfigSecrets(err.Error(), cfg))
+		}
+
+		if wantsJSONError(r) {
+			writeJSON(w, statusCode, map[string]string{
+				"error":   code,
+				"message": scrubConfigSecrets(message, cfg),
+			})
+			return
+		}
+
+		w.Header().Set("X-OnePace-Error", code)
+		http.Redirect(w, r, "/assets/"+clip, http.StatusFound)
 		return
 	}
 
@@ -230,6 +241,76 @@ func (h *Handler) handlePlay(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Location", dlURL)
 	w.WriteHeader(http.StatusFound)
+}
+
+func statusForPlayError(err error) (clip string, statusCode int, code string, message string) {
+	switch {
+	case errors.Is(err, debrid.ErrNotReady):
+		return "caching.mp4", http.StatusAccepted, assets.StatusCaching, "torrent is still caching"
+	case errors.Is(err, debrid.ErrUnauthorized):
+		return "auth_error.mp4", http.StatusUnauthorized, assets.StatusAuthError, "invalid or expired API key"
+	case errors.Is(err, debrid.ErrQuotaExceeded):
+		return "quota_exceeded.mp4", http.StatusPaymentRequired, assets.StatusQuotaExceeded, "debrid account quota exceeded"
+	case errors.Is(err, debrid.ErrRateLimited):
+		return "rate_limited.mp4", http.StatusTooManyRequests, assets.StatusRateLimited, "debrid provider rate limited"
+	case errors.Is(err, debrid.ErrNotCached):
+		return "uncached_disabled.mp4", http.StatusNotFound, assets.StatusUncachedDisabled, "stream is not cached and uncached downloads are disabled"
+	case errors.Is(err, debrid.ErrFileNotFound), errors.Is(err, ErrNotFound):
+		return "not_found.mp4", http.StatusNotFound, assets.StatusNotFound, "episode or file not found"
+	default:
+		return "provider_error.mp4", http.StatusBadGateway, assets.StatusProviderError, "debrid provider unavailable"
+	}
+}
+
+func wantsJSONError(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("errors")), "http") {
+		return true
+	}
+	accept := strings.TrimSpace(r.Header.Get("Accept"))
+	if accept == "" {
+		return false
+	}
+
+	var hasJSON bool
+	var jsonQ, otherSpecificQ float64
+	for _, part := range strings.Split(accept, ",") {
+		mediaRange, params, _ := strings.Cut(part, ";")
+		mediaType := strings.ToLower(strings.TrimSpace(mediaRange))
+		if mediaType == "" {
+			continue
+		}
+		q := 1.0
+		if params != "" {
+			for _, param := range strings.Split(params, ";") {
+				k, v, ok := strings.Cut(param, "=")
+				if !ok {
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(k), "q") {
+					if parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+						q = parsed
+					}
+				}
+			}
+		}
+		if q <= 0 {
+			continue
+		}
+		switch mediaType {
+		case "application/json":
+			hasJSON = true
+			if q > jsonQ {
+				jsonQ = q
+			}
+		case "*/*":
+			// Wildcard does not override explicit application/json preference.
+		default:
+			if q > otherSpecificQ {
+				otherSpecificQ = q
+			}
+		}
+	}
+	return hasJSON && jsonQ > 0 && jsonQ >= otherSpecificQ
 }
 
 func (h *Handler) handleStatic(w http.ResponseWriter, r *http.Request) {
@@ -271,10 +352,21 @@ func (h *Handler) handleStatic(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
-func (h *Handler) handleCachingAsset(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleStatusAsset(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	if !strings.HasSuffix(name, ".mp4") {
+		http.NotFound(w, r)
+		return
+	}
+	data, ok := assets.StatusVideo(name)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
 	w.Header().Set("Content-Type", "video/mp4")
-	http.ServeContent(w, r, "caching.mp4", time.Time{}, bytes.NewReader(assets.CachingMP4))
+	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 }
 
 func (h *Handler) handleAdminReload(w http.ResponseWriter, r *http.Request) {

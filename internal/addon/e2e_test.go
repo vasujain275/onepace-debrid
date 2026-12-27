@@ -22,6 +22,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
 	"github.com/vasujain275/onepace-debrid/internal/addon"
+	"github.com/vasujain275/onepace-debrid/internal/assets"
 	"github.com/vasujain275/onepace-debrid/internal/catalog"
 	"github.com/vasujain275/onepace-debrid/internal/configure"
 	"github.com/vasujain275/onepace-debrid/internal/debrid"
@@ -1163,5 +1164,100 @@ func TestE2EMultiSeriesCatalogMetaAndPlayback(t *testing.T) {
 	rrPlay := doReq(e.router, http.MethodGet, "/c/"+tok+"/play/MUHN_1?variant=regular&provider=torbox", nil)
 	if rrPlay.Code != http.StatusFound || !strings.HasPrefix(rrPlay.Header().Get("Location"), "https://cdn.mock-torbox.test/dl/") {
 		t.Fatalf("MUHN_1 play = (%d, %q)", rrPlay.Code, rrPlay.Header().Get("Location"))
+	}
+}
+
+func TestE2EPlaybackStatusVideosAndNegotiation(t *testing.T) {
+	e := newE2EEnv(t, true, "", "")
+
+	// 1. Uncached stream with allow_uncached=off -> uncached_disabled.mp4 (404 JSON).
+	_, tokNoUncached, _ := e2eGenerateToken(t, e.router, url.Values{
+		"torbox_key":     {e2eAPIKey},
+		"allow_uncached": {"off"},
+		"p2p_fallback":   {"off"},
+		"seed":           {"1"},
+	})
+	if tokNoUncached == "" {
+		t.Fatalf("failed to generate token")
+	}
+
+	rr := doReq(e.router, http.MethodGet, "/c/"+tokNoUncached+"/play/RO_1?variant=regular", nil)
+	if rr.Code != http.StatusFound || rr.Header().Get("Location") != "/assets/uncached_disabled.mp4" {
+		t.Fatalf("uncached play = (%d, %q), want 302 /assets/uncached_disabled.mp4", rr.Code, rr.Header().Get("Location"))
+	}
+	if rr.Header().Get("X-OnePace-Error") != assets.StatusUncachedDisabled {
+		t.Fatalf("X-OnePace-Error = %q, want %q", rr.Header().Get("X-OnePace-Error"), assets.StatusUncachedDisabled)
+	}
+	if rr.Header().Get("Cache-Control") != "no-store" || rr.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing security headers: cc=%q rp=%q", rr.Header().Get("Cache-Control"), rr.Header().Get("Referrer-Policy"))
+	}
+
+	// Follow redirect to /assets/uncached_disabled.mp4 (200 + 206 Range).
+	rrAsset := doReq(e.router, http.MethodGet, rr.Header().Get("Location"), nil)
+	if rrAsset.Code != http.StatusOK || rrAsset.Header().Get("Content-Type") != "video/mp4" {
+		t.Fatalf("asset GET = (%d, %q)", rrAsset.Code, rrAsset.Header().Get("Content-Type"))
+	}
+	wantClip, _ := assets.StatusVideo("uncached_disabled.mp4")
+	if !bytes.Equal(rrAsset.Body.Bytes(), wantClip) {
+		t.Fatalf("uncached_disabled.mp4 bytes mismatch")
+	}
+	rrRange := doReq(e.router, http.MethodGet, rr.Header().Get("Location"), map[string]string{"Range": "bytes=0-15"})
+	if rrRange.Code != http.StatusPartialContent || !bytes.Equal(rrRange.Body.Bytes(), wantClip[:16]) {
+		t.Fatalf("asset range GET = %d, len=%d", rrRange.Code, rrRange.Body.Len())
+	}
+
+	// Negotiated HTTP/JSON response for uncached error.
+	rrJSON := doReq(e.router, http.MethodGet, "/c/"+tokNoUncached+"/play/RO_1?variant=regular&errors=http", nil)
+	if rrJSON.Code != http.StatusNotFound {
+		t.Fatalf("errors=http status = %d, want 404", rrJSON.Code)
+	}
+	var errPayload map[string]string
+	if err := json.Unmarshal(rrJSON.Body.Bytes(), &errPayload); err != nil {
+		t.Fatalf("decode JSON: %v", err)
+	}
+	if errPayload["error"] != assets.StatusUncachedDisabled {
+		t.Fatalf("JSON error = %q, want %q", errPayload["error"], assets.StatusUncachedDisabled)
+	}
+
+	// 2. Revoked/wrong API key -> auth_error.mp4 (401 JSON).
+	const badKey = "tb_revoked_key_00000"
+	tokBadKey, err := e.codec.Encode(security.UserConfig{
+		Version:       2,
+		Providers:     []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: badKey}},
+		AllowUncached: true,
+		Seed:          security.SeedAuto,
+	})
+	if err != nil {
+		t.Fatalf("encode badKey token: %v", err)
+	}
+
+	rrAuth := doReq(e.router, http.MethodGet, "/c/"+tokBadKey+"/play/RO_1?variant=regular", nil)
+	if rrAuth.Code != http.StatusFound || rrAuth.Header().Get("Location") != "/assets/auth_error.mp4" {
+		t.Fatalf("auth play = (%d, %q), want 302 /assets/auth_error.mp4", rrAuth.Code, rrAuth.Header().Get("Location"))
+	}
+	if rrAuth.Header().Get("X-OnePace-Error") != assets.StatusAuthError {
+		t.Fatalf("X-OnePace-Error = %q, want %q", rrAuth.Header().Get("X-OnePace-Error"), assets.StatusAuthError)
+	}
+
+	rrAuthJSON := doReq(e.router, http.MethodGet, "/c/"+tokBadKey+"/play/RO_1?variant=regular", map[string]string{
+		"Accept": "application/json",
+	})
+	if rrAuthJSON.Code != http.StatusUnauthorized {
+		t.Fatalf("Accept JSON auth status = %d, want 401", rrAuthJSON.Code)
+	}
+
+	// 3. Unknown episode -> not_found.mp4 (404 JSON) and traversal /assets/../secret -> 404.
+	rrMissing := doReq(e.router, http.MethodGet, "/c/"+tokNoUncached+"/play/RO_999", nil)
+	if rrMissing.Code != http.StatusFound || rrMissing.Header().Get("Location") != "/assets/not_found.mp4" {
+		t.Fatalf("missing episode = (%d, %q), want 302 /assets/not_found.mp4", rrMissing.Code, rrMissing.Header().Get("Location"))
+	}
+	if rrTrav := doReq(e.router, http.MethodGet, "/assets/../secret", nil); rrTrav.Code != http.StatusNotFound {
+		t.Fatalf("traversal status = %d, want 404", rrTrav.Code)
+	}
+
+	// 4. Verify no API keys leaked in logs.
+	logs := e.logBuf.String()
+	if strings.Contains(logs, e2eAPIKey) || strings.Contains(logs, badKey) {
+		t.Fatalf("API key leaked in logs: %s", logs)
 	}
 }
