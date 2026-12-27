@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -19,10 +20,11 @@ var (
 )
 
 type snapshot struct {
-	catalog  CatalogResponse
-	meta     MetaResponse
-	episodes map[string]EpisodeEntry
-	loadedAt time.Time
+	catalog    CatalogResponse
+	meta       MetaResponse
+	episodes   map[string]EpisodeEntry
+	episodeIDs []string
+	loadedAt   time.Time
 }
 
 // Store holds an immutable catalog snapshot swapped atomically on Load.
@@ -84,15 +86,19 @@ func (s *Store) LoadBytes(catalogJSON, metaJSON, indexJSON []byte) error {
 	}
 
 	episodes := make(map[string]EpisodeEntry, len(idx.Episodes))
+	episodeIDs := make([]string, 0, len(idx.Episodes))
 	for id, ep := range idx.Episodes {
 		episodes[id] = ep
+		episodeIDs = append(episodeIDs, id)
 	}
+	slices.Sort(episodeIDs)
 
 	s.snap.Store(&snapshot{
-		catalog:  cat,
-		meta:     meta,
-		episodes: episodes,
-		loadedAt: time.Now().UTC(),
+		catalog:    cat,
+		meta:       meta,
+		episodes:   episodes,
+		episodeIDs: episodeIDs,
+		loadedAt:   time.Now().UTC(),
 	})
 	return nil
 }
@@ -139,6 +145,15 @@ func (s *Store) Episode(id string) (EpisodeEntry, bool) {
 	}
 	ep, ok := snap.episodes[id]
 	return ep, ok
+}
+
+// EpisodeIDs returns a sorted slice of all loaded episode IDs.
+func (s *Store) EpisodeIDs() []string {
+	snap := s.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	return slices.Clone(snap.episodeIDs)
 }
 
 // Variant looks up a stream variant for episodeID using case-insensitive

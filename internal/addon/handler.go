@@ -187,25 +187,28 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handlePlay(w http.ResponseWriter, r *http.Request) {
 	episodeID := chi.URLParam(r, "episodeID")
 	variant := r.URL.Query().Get("variant")
+	providerID := r.URL.Query().Get("provider")
 	cfg, _ := r.Context().Value(ctxKeyConfig).(security.UserConfig)
 	userIP := middleware.ClientIP(r, h.TrustProxy)
 
-	dlURL, err := h.Service.ResolvePlay(r.Context(), episodeID, variant, cfg, userIP)
+	dlURL, err := h.Service.ResolvePlay(r.Context(), episodeID, variant, providerID, cfg, userIP)
 	if err != nil {
 		switch {
 		case errors.Is(err, debrid.ErrNotReady):
 			w.Header().Set("Cache-Control", "no-store")
 			http.Redirect(w, r, "/assets/caching.mp4", http.StatusFound)
 		case errors.Is(err, ErrKeyRequired):
-			writeError(w, http.StatusBadRequest, "torbox api key required")
+			writeError(w, http.StatusBadRequest, "debrid api key required")
+		case errors.Is(err, debrid.ErrUnsupportedProvider):
+			writeError(w, http.StatusBadRequest, "unsupported debrid provider")
 		case errors.Is(err, ErrNotFound), errors.Is(err, debrid.ErrNotCached), errors.Is(err, debrid.ErrFileNotFound):
 			writeError(w, http.StatusNotFound, "stream not available")
 		case errors.Is(err, debrid.ErrUnauthorized):
 			writeError(w, http.StatusUnauthorized, "debrid authentication failed")
-		case errors.Is(err, debrid.ErrRateLimited):
-			writeError(w, http.StatusTooManyRequests, "debrid rate limit exceeded")
+		case errors.Is(err, debrid.ErrRateLimited), errors.Is(err, debrid.ErrQuotaExceeded):
+			writeError(w, http.StatusTooManyRequests, "debrid rate limit or quota exceeded")
 		default:
-			h.Service.logger().Error("play resolution failed", "episode", episodeID, "variant", variant, "error", scrubSecret(err.Error(), cfg.TorBoxKey))
+			h.Service.logger().Error("play resolution failed", "episode", episodeID, "variant", variant, "provider", providerID, "error", scrubConfigSecrets(err.Error(), cfg))
 			writeError(w, http.StatusBadGateway, "upstream debrid error")
 		}
 		return

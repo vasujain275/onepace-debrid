@@ -40,6 +40,9 @@ func TestNewClient(t *testing.T) {
 	if c.Name() != "torbox" {
 		t.Fatalf("Name() = %q, want %q", c.Name(), "torbox")
 	}
+	if c.Code() != "TB" {
+		t.Fatalf("Code() = %q, want %q", c.Code(), "TB")
+	}
 	if c.HTTPClient == nil || c.HTTPClient.Timeout != defaultTimeout {
 		t.Fatalf("unexpected default HTTPClient: %+v", c.HTTPClient)
 	}
@@ -87,6 +90,13 @@ func TestVerifyKey(t *testing.T) {
 			status:  http.StatusTooManyRequests,
 			body:    `{"success":false,"error":"RATE_LIMIT"}`,
 			wantErr: debrid.ErrRateLimited,
+		},
+		{
+			name:    "509 quota exceeded",
+			apiKey:  testKey,
+			status:  509,
+			body:    `{"success":false,"error":"QUOTA"}`,
+			wantErr: debrid.ErrQuotaExceeded,
 		},
 		{
 			name:    "empty key",
@@ -140,6 +150,25 @@ func TestVerifyKey(t *testing.T) {
 				t.Fatalf("expected server call")
 			}
 		})
+	}
+}
+
+func TestVerifyKeyRetriesTransient503(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"data":{"id":1}}`))
+	}))
+	defer srv.Close()
+
+	if err := NewClient(srv.URL).VerifyKey(context.Background(), "tb_key"); err != nil {
+		t.Fatalf("VerifyKey err: %v", err)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
 	}
 }
 
@@ -282,10 +311,10 @@ func TestListTorrents(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListTorrents error: %v", err)
 		}
-		if len(got) != 1 || got[0].ID != 101 || got[0].Hash != "abcdef" || !got[0].Cached {
+		if len(got) != 1 || got[0].ID != "101" || got[0].Hash != "abcdef" || !got[0].Cached || got[0].Status != debrid.StatusReady {
 			t.Fatalf("unexpected result: %+v", got)
 		}
-		if len(got[0].Files) != 2 || got[0].Files[0].Name != "ep1.mkv" || got[0].Files[1].Name != "ep2.mkv" {
+		if len(got[0].Files) != 2 || got[0].Files[0].ID != "1" || got[0].Files[0].Name != "ep1.mkv" || got[0].Files[1].Name != "ep2.mkv" {
 			t.Fatalf("unexpected files: %+v", got[0].Files)
 		}
 	})
@@ -308,20 +337,29 @@ func TestListTorrents(t *testing.T) {
 
 func TestGetTorrent(t *testing.T) {
 	tests := []struct {
-		name    string
-		data    string
-		wantID  int
-		wantErr bool
+		name       string
+		data       string
+		wantID     string
+		wantStatus debrid.TorrentStatus
+		wantErr    bool
 	}{
 		{
-			name:   "single object",
-			data:   `{"id":77,"hash":"AABB","name":"Arc","download_state":"completed"}`,
-			wantID: 77,
+			name:       "single object",
+			data:       `{"id":77,"hash":"AABB","name":"Arc","progress":1,"download_state":"completed"}`,
+			wantID:     "77",
+			wantStatus: debrid.StatusReady,
 		},
 		{
-			name:   "single element array fallback",
-			data:   `[{"id":88,"hash":"CCDD","name":"Arc 2","download_state":"downloading"}]`,
-			wantID: 88,
+			name:       "single element array fallback",
+			data:       `[{"id":88,"hash":"CCDD","name":"Arc 2","progress":0.5,"download_state":"downloading"}]`,
+			wantID:     "88",
+			wantStatus: debrid.StatusDownloading,
+		},
+		{
+			name:       "error state",
+			data:       `{"id":89,"hash":"EEFF","name":"Arc 3","download_state":"error"}`,
+			wantID:     "89",
+			wantStatus: debrid.StatusError,
 		},
 		{
 			name:    "null data",
@@ -350,7 +388,7 @@ func TestGetTorrent(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			got, err := NewClient(srv.URL).GetTorrent(context.Background(), "key", 77)
+			got, err := NewClient(srv.URL).GetTorrent(context.Background(), "key", "77")
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got %+v", got)
@@ -360,14 +398,14 @@ func TestGetTorrent(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected err: %v", err)
 			}
-			if got.ID != tc.wantID {
-				t.Fatalf("ID = %d, want %d", got.ID, tc.wantID)
+			if got.ID != tc.wantID || got.Status != tc.wantStatus {
+				t.Fatalf("got = %+v, want ID=%q Status=%v", got, tc.wantID, tc.wantStatus)
 			}
 		})
 	}
 }
 
-func TestCreateTorrent(t *testing.T) {
+func TestCreateTorrentAndSelectFiles(t *testing.T) {
 	t.Run("multipart fields and torrent_id response", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost || r.URL.Path != "/torrents/createtorrent" {
@@ -389,12 +427,19 @@ func TestCreateTorrent(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		got, err := NewClient(srv.URL).CreateTorrent(context.Background(), "key", "magnet:?xt=urn:btih:abc", debrid.SeedYes, true)
+		c := NewClient(srv.URL)
+		got, err := c.CreateTorrent(context.Background(), "key", "magnet:?xt=urn:btih:abc", debrid.CreateOptions{
+			Seed:       debrid.SeedYes,
+			CachedOnly: true,
+		})
 		if err != nil {
 			t.Fatalf("CreateTorrent error: %v", err)
 		}
-		if got.ID != 555 || got.Hash != "abc123" {
+		if got.ID != "555" || got.Hash != "abc123" {
 			t.Fatalf("got = %+v", got)
+		}
+		if err := c.SelectFiles(context.Background(), "key", "555", []string{"1"}); err != nil {
+			t.Fatalf("SelectFiles error: %v", err)
 		}
 	})
 
@@ -413,12 +458,15 @@ func TestCreateTorrent(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		got, err := NewClient(srv.URL).CreateTorrent(context.Background(), "key", "magnet:?xt=urn:btih:def", debrid.SeedMode(99), false)
+		got, err := NewClient(srv.URL).CreateTorrent(context.Background(), "key", "magnet:?xt=urn:btih:def", debrid.CreateOptions{
+			Seed:       debrid.SeedMode(99),
+			CachedOnly: false,
+		})
 		if err != nil {
 			t.Fatalf("CreateTorrent error: %v", err)
 		}
-		if got.ID != 9 {
-			t.Fatalf("ID = %d, want 9", got.ID)
+		if got.ID != "9" {
+			t.Fatalf("ID = %q, want 9", got.ID)
 		}
 	})
 
@@ -438,7 +486,10 @@ func TestCreateTorrent(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			_, err := NewClient(srv.URL).CreateTorrent(context.Background(), "key", "magnet:?xt=urn:btih:x", debrid.SeedAuto, true)
+			_, err := NewClient(srv.URL).CreateTorrent(context.Background(), "key", "magnet:?xt=urn:btih:x", debrid.CreateOptions{
+				Seed:       debrid.SeedAuto,
+				CachedOnly: true,
+			})
 			if !errors.Is(err, debrid.ErrNotCached) {
 				t.Fatalf("err = %v, want ErrNotCached", err)
 			}
@@ -472,7 +523,7 @@ func TestRequestDownloadLink(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		got, err := NewClient(srv.URL).RequestDownloadLink(context.Background(), testKey, 12, 3, "203.0.113.5")
+		got, err := NewClient(srv.URL).RequestDownloadLink(context.Background(), testKey, "12", "3", "203.0.113.5")
 		if err != nil {
 			t.Fatalf("RequestDownloadLink error: %v", err)
 		}
@@ -490,7 +541,7 @@ func TestRequestDownloadLink(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		if _, err := NewClient(srv.URL).RequestDownloadLink(context.Background(), testKey, 12, 3, "  "); err != nil {
+		if _, err := NewClient(srv.URL).RequestDownloadLink(context.Background(), testKey, "12", "3", "  "); err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
 	})
@@ -512,7 +563,7 @@ func TestRequestDownloadLink(t *testing.T) {
 				}))
 				defer srv.Close()
 
-				_, err := NewClient(srv.URL).RequestDownloadLink(context.Background(), testKey, 12, 3, "")
+				_, err := NewClient(srv.URL).RequestDownloadLink(context.Background(), testKey, "12", "3", "")
 				assertNoSecretLeak(t, err, testKey)
 			})
 		}
@@ -528,7 +579,7 @@ func TestRequestDownloadLink(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			_, err := NewClient(srv.URL).RequestDownloadLink(context.Background(), testKey, 1, 2, "")
+			_, err := NewClient(srv.URL).RequestDownloadLink(context.Background(), testKey, "1", "2", "")
 			assertNoSecretLeak(t, err, testKey)
 		})
 
@@ -538,7 +589,7 @@ func TestRequestDownloadLink(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			_, err := NewClient(srv.URL).RequestDownloadLink(context.Background(), testKey, 1, 2, "")
+			_, err := NewClient(srv.URL).RequestDownloadLink(context.Background(), testKey, "1", "2", "")
 			assertNoSecretLeak(t, err, testKey)
 		})
 
@@ -555,7 +606,7 @@ func TestRequestDownloadLink(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			_, err := NewClient(srv.URL).RequestDownloadLink(context.Background(), testKey, 1, 2, "")
+			_, err := NewClient(srv.URL).RequestDownloadLink(context.Background(), testKey, "1", "2", "")
 			assertNoSecretLeak(t, err, testKey)
 			if targetHits.Load() != 0 {
 				t.Fatalf("redirect target was followed %d times", targetHits.Load())
@@ -567,7 +618,7 @@ func TestRequestDownloadLink(t *testing.T) {
 			baseURL := srv.URL
 			srv.Close()
 
-			_, err := NewClient(baseURL).RequestDownloadLink(context.Background(), testKey, 1, 2, "")
+			_, err := NewClient(baseURL).RequestDownloadLink(context.Background(), testKey, "1", "2", "")
 			assertNoSecretLeak(t, err, testKey)
 		})
 	})

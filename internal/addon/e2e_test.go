@@ -25,6 +25,7 @@ import (
 	"github.com/vasujain275/onepace-debrid/internal/catalog"
 	"github.com/vasujain275/onepace-debrid/internal/configure"
 	"github.com/vasujain275/onepace-debrid/internal/debrid"
+	"github.com/vasujain275/onepace-debrid/internal/debrid/realdebrid"
 	"github.com/vasujain275/onepace-debrid/internal/debrid/torbox"
 	"github.com/vasujain275/onepace-debrid/internal/logging"
 	"github.com/vasujain275/onepace-debrid/internal/middleware"
@@ -317,13 +318,14 @@ func e2eExtractBTIH(magnet string) string {
 }
 
 type e2eEnv struct {
-	dataDir string
-	store   *catalog.Store
-	codec   *security.ConfigCodec
-	torbox  *e2eMockTorBox
-	logBuf  *e2eSafeBuffer
-	router  chi.Router
-	public  string
+	dataDir  string
+	store    *catalog.Store
+	codec    *security.ConfigCodec
+	torbox   *e2eMockTorBox
+	registry *debrid.Registry
+	logBuf   *e2eSafeBuffer
+	router   chi.Router
+	public   string
 }
 
 func e2eWriteFixture(t *testing.T, dataDir, epTitle string) {
@@ -438,6 +440,7 @@ func newE2EEnv(t *testing.T, withSecret bool, password, adminToken string) *e2eE
 
 	mockTB := newE2EMockTorBox(t, e2eAPIKey)
 	tbClient := torbox.NewClient(mockTB.srv.URL)
+	registry := debrid.NewRegistry(tbClient)
 	cache := debrid.NewCache(5*time.Minute, time.Minute, 128)
 	logBuf := &e2eSafeBuffer{}
 	logger := logging.New("debug", "json", logBuf)
@@ -450,7 +453,7 @@ func newE2EEnv(t *testing.T, withSecret bool, password, adminToken string) *e2eE
 	const publicURL = "https://addon.e2e.example"
 
 	cfgSvc := &configure.Service{
-		Debrid:  tbClient,
+		Debrid:  registry,
 		Codec:   codec,
 		Version: "1.2.3",
 	}
@@ -463,7 +466,7 @@ func newE2EEnv(t *testing.T, withSecret bool, password, adminToken string) *e2eE
 
 	svc := &addon.Service{
 		Store:   store,
-		Debrid:  tbClient,
+		Debrid:  registry,
 		Cache:   cache,
 		Codec:   codec,
 		Logger:  logger,
@@ -486,13 +489,14 @@ func newE2EEnv(t *testing.T, withSecret bool, password, adminToken string) *e2eE
 	handler.Mount(router)
 
 	return &e2eEnv{
-		dataDir: dataDir,
-		store:   store,
-		codec:   codec,
-		torbox:  mockTB,
-		logBuf:  logBuf,
-		router:  router,
-		public:  publicURL,
+		dataDir:  dataDir,
+		store:    store,
+		codec:    codec,
+		torbox:   mockTB,
+		registry: registry,
+		logBuf:   logBuf,
+		router:   router,
+		public:   publicURL,
 	}
 }
 
@@ -788,7 +792,7 @@ func TestE2EPasswordAndEncryptionAndRedaction(t *testing.T) {
 		}
 	}
 
-	// Valid password mints encrypted v1e.* signed token.
+	// Valid password mints encrypted v2e.* signed token.
 	st, tok, _ := e2eGenerateToken(t, e.router, url.Values{
 		"torbox_key":     {e2eAPIKey},
 		"addon_password": {e2ePassword},
@@ -798,8 +802,8 @@ func TestE2EPasswordAndEncryptionAndRedaction(t *testing.T) {
 	if st != http.StatusOK || tok == "" {
 		t.Fatalf("generate valid failed: status=%d tok=%q", st, tok)
 	}
-	if !strings.HasPrefix(tok, "v1e.") {
-		t.Fatalf("expected encrypted v1e. token, got %q", tok)
+	if !strings.HasPrefix(tok, "v2e.") {
+		t.Fatalf("expected encrypted v2e. token, got %q", tok)
 	}
 	stdEnc := base64.StdEncoding.EncodeToString([]byte(e2eAPIKey))
 	urlEnc := base64.RawURLEncoding.EncodeToString([]byte(e2eAPIKey))
@@ -826,7 +830,7 @@ func TestE2EPasswordAndEncryptionAndRedaction(t *testing.T) {
 	// Tampered and unsigned tokens return 403.
 	parts := strings.Split(tok, ".")
 	if len(parts) != 3 {
-		t.Fatalf("expected 3-part signed v1e token, got %d parts", len(parts))
+		t.Fatalf("expected 3-part signed v2e token, got %d parts", len(parts))
 	}
 	unsigned := parts[0] + "." + parts[1]
 	sigLast := parts[2][len(parts[2])-1]
@@ -971,5 +975,96 @@ func TestE2ERoutesCoexistence(t *testing.T) {
 				t.Fatalf("GET %s Content-Type = %q, want substring %q", tc.path, ct, tc.want)
 			}
 		})
+	}
+}
+
+func TestE2EMultiProviderStacking(t *testing.T) {
+	const rdKey = "rd_e2e_secret_key_123456"
+
+	var rdSelected bool
+	rdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+rdKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/torrents/instantAvailability/"):
+			_, _ = w.Write([]byte(`{"` + e2eRegularHash + `":{"rd":[{"1":{"filename":"` + e2eRegularFile + `","filesize":100}}]}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/torrents":
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/torrents/addMagnet":
+			_, _ = w.Write([]byte(`{"id":"RD77"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/torrents/selectFiles/RD77":
+			rdSelected = true
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/torrents/info/RD77":
+			if !rdSelected {
+				_, _ = w.Write([]byte(`{"id":"RD77","hash":"` + e2eRegularHash + `","status":"waiting_files_selection","progress":0,"files":[{"id":1,"path":"/` + e2eRegularFile + `","bytes":440401920,"selected":0}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"RD77","hash":"` + e2eRegularHash + `","status":"downloaded","progress":100,"files":[{"id":1,"path":"/` + e2eRegularFile + `","bytes":440401920,"selected":1}],"links":["https://real-debrid.com/d/RD77_F1"]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/unrestrict/link":
+			_, _ = w.Write([]byte(`{"download":"https://cdn.mock-rd.test/dl/RD77/ep1.mkv"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer rdSrv.Close()
+
+	e := newE2EEnv(t, true, "", "")
+	rdClient := realdebrid.NewClient(rdSrv.URL)
+	e.registry.Register(rdClient)
+	e.torbox.setCached(e2eExtendedHash, true)
+
+	form := url.Values{
+		"provider_order":  {debrid.ProviderRealDebrid, debrid.ProviderTorBox},
+		"key_realdebrid":  {rdKey},
+		"key_torbox":      {e2eAPIKey},
+		"allow_uncached":  {"off"},
+		"p2p_fallback":    {"off"},
+		"pixeldrain_mode": {security.PixeldrainOff},
+		"seed":            {"1"},
+	}
+	st, tok, body := e2eGenerateToken(t, e.router, form)
+	if st != http.StatusOK || tok == "" {
+		t.Fatalf("generate failed: status=%d body=%s", st, body)
+	}
+	if !strings.Contains(body, "Real-Debrid → TorBox") {
+		t.Fatalf("expected priority stamp in install card, got %s", body)
+	}
+
+	rr := doReq(e.router, http.MethodGet, "/c/"+tok+"/stream/series/RO_1.json", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("stream status = %d, want 200", rr.Code)
+	}
+	var resp addon.StreamResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Streams) != 2 {
+		t.Fatalf("len(streams) = %d, want 2: %+v", len(resp.Streams), resp.Streams)
+	}
+	if !strings.HasPrefix(resp.Streams[0].Name, "[RD+]") {
+		t.Fatalf("stream[0] = %q, want [RD+]", resp.Streams[0].Name)
+	}
+	if !strings.HasPrefix(resp.Streams[1].Name, "[TB+]") {
+		t.Fatalf("stream[1] = %q, want [TB+]", resp.Streams[1].Name)
+	}
+
+	// Play RD stream -> triggers addMagnet -> waiting_files_selection -> selectFiles -> unrestrict/link -> 302.
+	rrRD := doReq(e.router, http.MethodGet, "/c/"+tok+"/play/RO_1?variant=regular&provider=realdebrid", nil)
+	if rrRD.Code != http.StatusFound || rrRD.Header().Get("Location") != "https://cdn.mock-rd.test/dl/RD77/ep1.mkv" {
+		t.Fatalf("RD play = (%d, %q)", rrRD.Code, rrRD.Header().Get("Location"))
+	}
+
+	// Play TB stream -> redirects to TorBox CDN.
+	rrTB := doReq(e.router, http.MethodGet, "/c/"+tok+"/play/RO_1?variant=extended&provider=torbox", nil)
+	if rrTB.Code != http.StatusFound || !strings.HasPrefix(rrTB.Header().Get("Location"), "https://cdn.mock-torbox.test/dl/") {
+		t.Fatalf("TB play = (%d, %q)", rrTB.Code, rrTB.Header().Get("Location"))
+	}
+
+	logs := e.logBuf.String()
+	if strings.Contains(logs, rdKey) || strings.Contains(logs, e2eAPIKey) {
+		t.Fatalf("secret leaked in logs: %s", logs)
 	}
 }

@@ -178,6 +178,10 @@ func TestStoreLoadAndReads(t *testing.T) {
 	if _, ok := s.Episode("missing:1:1"); ok {
 		t.Fatal("Episode(miss) ok = true, want false")
 	}
+	epIDs := s.EpisodeIDs()
+	if len(epIDs) != 3 || epIDs[0] != "onepace:1:1" || epIDs[1] != "onepace:1:2" || epIDs[2] != "onepace:1:3" {
+		t.Fatalf("EpisodeIDs() = %v", epIDs)
+	}
 
 	// Variant lookups.
 	variantTests := []struct {

@@ -18,6 +18,10 @@ import (
 	"github.com/vasujain275/onepace-debrid/internal/catalog"
 	"github.com/vasujain275/onepace-debrid/internal/configure"
 	"github.com/vasujain275/onepace-debrid/internal/debrid"
+	"github.com/vasujain275/onepace-debrid/internal/debrid/alldebrid"
+	"github.com/vasujain275/onepace-debrid/internal/debrid/debridlink"
+	"github.com/vasujain275/onepace-debrid/internal/debrid/premiumize"
+	"github.com/vasujain275/onepace-debrid/internal/debrid/realdebrid"
 	"github.com/vasujain275/onepace-debrid/internal/debrid/torbox"
 	"github.com/vasujain275/onepace-debrid/internal/env"
 	"github.com/vasujain275/onepace-debrid/internal/logging"
@@ -49,6 +53,7 @@ type Application struct {
 	Syncer           *catalog.RemoteSyncer
 	SyncInterval     time.Duration
 	Codec            *security.ConfigCodec
+	Debrid           *debrid.Registry
 	TorBox           *torbox.Client
 	Cache            *debrid.Cache
 	ConfigureLimiter *middleware.RateLimiter
@@ -74,6 +79,10 @@ func NewApplication(version string) (*Application, error) {
 	addonPassword := env.GetString("ADDON_PASSWORD", "")
 	adminReloadToken := env.GetString("ADMIN_RELOAD_TOKEN", "")
 	torboxBase := env.GetString("TORBOX_API_BASE", torbox.DefaultBaseURL)
+	realDebridBase := env.GetString("REALDEBRID_API_BASE", realdebrid.DefaultBaseURL)
+	allDebridBase := env.GetString("ALLDEBRID_API_BASE", alldebrid.DefaultBaseURL)
+	premiumizeBase := env.GetString("PREMIUMIZE_API_BASE", premiumize.DefaultBaseURL)
+	debridLinkBase := env.GetString("DEBRIDLINK_API_BASE", debridlink.DefaultBaseURL)
 	cachedTTL := env.GetDuration("TORBOX_CACHE_TTL_CACHED", defaultCachedTTL)
 	uncachedTTL := env.GetDuration("TORBOX_CACHE_TTL_UNCACHED", defaultUncachedTTL)
 	configureRPM := env.GetInt("RATE_LIMIT_CONFIGURE_RPM", defaultConfigureRateLimitRPM)
@@ -86,7 +95,7 @@ func NewApplication(version string) (*Application, error) {
 		return nil, fmt.Errorf("parse CONFIG_SECRET: %w", err)
 	}
 	if len(secret) == 0 {
-		logger.Warn("CONFIG_SECRET is not set; using unencrypted v1p dev fallback for config tokens (do not use in production)")
+		logger.Warn("CONFIG_SECRET is not set; using unencrypted v2p dev fallback for config tokens (do not use in production)")
 	}
 
 	codec, err := security.NewConfigCodec(secret, addonPassword)
@@ -137,12 +146,19 @@ func NewApplication(version string) (*Application, error) {
 	}
 
 	tbClient := torbox.NewClient(torboxBase)
+	registry := debrid.NewRegistry(
+		tbClient,
+		realdebrid.NewClient(realDebridBase),
+		alldebrid.NewClient(allDebridBase),
+		premiumize.NewClient(premiumizeBase),
+		debridlink.NewClient(debridLinkBase),
+	)
 	cache := debrid.NewCache(cachedTTL, uncachedTTL, defaultCacheMaxEntries)
 	configureLimiter := middleware.NewRateLimiter(configureRPM, trustProxy)
 	playLimiter := middleware.NewRateLimiter(playRPM, trustProxy)
 
 	cfgSvc := &configure.Service{
-		Debrid:  tbClient,
+		Debrid:  registry,
 		Codec:   codec,
 		Version: version,
 	}
@@ -156,7 +172,7 @@ func NewApplication(version string) (*Application, error) {
 
 	svc := &addon.Service{
 		Store:           store,
-		Debrid:          tbClient,
+		Debrid:          registry,
 		Cache:           cache,
 		Codec:           codec,
 		Logger:          logger,
@@ -189,6 +205,7 @@ func NewApplication(version string) (*Application, error) {
 		Syncer:           syncer,
 		SyncInterval:     syncInterval,
 		Codec:            codec,
+		Debrid:           registry,
 		TorBox:           tbClient,
 		Cache:            cache,
 		ConfigureLimiter: configureLimiter,

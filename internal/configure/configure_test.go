@@ -17,11 +17,25 @@ import (
 )
 
 type fakeDebrid struct {
+	name      string
+	code      string
 	verifyErr error
 	lastKey   string
 }
 
-func (f *fakeDebrid) Name() string { return "fake" }
+func (f *fakeDebrid) Name() string {
+	if f.name != "" {
+		return f.name
+	}
+	return debrid.ProviderTorBox
+}
+
+func (f *fakeDebrid) Code() string {
+	if f.code != "" {
+		return f.code
+	}
+	return "TB"
+}
 
 func (f *fakeDebrid) VerifyKey(_ context.Context, apiKey string) error {
 	f.lastKey = apiKey
@@ -36,15 +50,19 @@ func (f *fakeDebrid) ListTorrents(context.Context, string) ([]debrid.TorrentInfo
 	return nil, nil
 }
 
-func (f *fakeDebrid) GetTorrent(context.Context, string, int) (*debrid.TorrentInfo, error) {
+func (f *fakeDebrid) GetTorrent(context.Context, string, string) (*debrid.TorrentInfo, error) {
 	return nil, nil
 }
 
-func (f *fakeDebrid) CreateTorrent(context.Context, string, string, debrid.SeedMode, bool) (*debrid.TorrentInfo, error) {
+func (f *fakeDebrid) CreateTorrent(context.Context, string, string, debrid.CreateOptions) (*debrid.TorrentInfo, error) {
 	return nil, nil
 }
 
-func (f *fakeDebrid) RequestDownloadLink(context.Context, string, int, int, string) (string, error) {
+func (f *fakeDebrid) SelectFiles(context.Context, string, string, []string) error {
+	return nil
+}
+
+func (f *fakeDebrid) RequestDownloadLink(context.Context, string, string, string, string) (string, error) {
 	return "", nil
 }
 
@@ -66,13 +84,18 @@ func newTestRouter(t *testing.T, h *Handler) chi.Router {
 
 func newTestHandler(t *testing.T, secret []byte, password string, prov debrid.Provider, limiter *middleware.RateLimiter) (*Handler, *security.ConfigCodec) {
 	t.Helper()
+	return newTestHandlerWithRegistry(t, secret, password, debrid.NewRegistry(prov), limiter)
+}
+
+func newTestHandlerWithRegistry(t *testing.T, secret []byte, password string, reg *debrid.Registry, limiter *middleware.RateLimiter) (*Handler, *security.ConfigCodec) {
+	t.Helper()
 	codec, err := security.NewConfigCodec(secret, password)
 	if err != nil {
 		t.Fatalf("NewConfigCodec: %v", err)
 	}
 	return &Handler{
 		Service: &Service{
-			Debrid:  prov,
+			Debrid:  reg,
 			Codec:   codec,
 			Version: "1.2.3",
 		},
@@ -107,7 +130,7 @@ func TestRootRedirect(t *testing.T) {
 	}
 }
 
-func TestConfigurePageHeadersAndPasswordField(t *testing.T) {
+func TestConfigurePageHeadersAndPasswordFieldAndControls(t *testing.T) {
 	cases := []struct {
 		name     string
 		password string
@@ -139,6 +162,19 @@ func TestConfigurePageHeadersAndPasswordField(t *testing.T) {
 			if !strings.Contains(body, "<form") {
 				t.Fatalf("expected form in response body")
 			}
+			for _, want := range []string{
+				`id="add-provider-select"`,
+				`id="add-provider-btn"`,
+				`data-move-up`,
+				`data-move-down`,
+				`data-remove-provider`,
+				`name="pixeldrain_mode"`,
+				`Seed Mode (TorBox only)`,
+			} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("configure page missing %q", want)
+				}
+			}
 			hasPwd := strings.Contains(body, `name="addon_password"`)
 			if hasPwd != tc.wantPwd {
 				t.Fatalf("password field present = %v, want %v", hasPwd, tc.wantPwd)
@@ -148,22 +184,27 @@ func TestConfigurePageHeadersAndPasswordField(t *testing.T) {
 }
 
 func TestEditConfigurePage(t *testing.T) {
-	const rawKey = "tb_super_secret_key_9876"
+	const rawTBKey = "tb_super_secret_key_9876"
+	const rawRDKey = "rd_super_secret_key_4321"
 	h, codec := newTestHandler(t, newTestSecret(t), "pw123", &fakeDebrid{}, nil)
 	r := newTestRouter(t, h)
 
 	token, err := codec.Encode(security.UserConfig{
-		Version:       1,
-		TorBoxKey:     rawKey,
-		AllowUncached: false,
-		P2PFallback:   true,
-		Seed:          security.SeedYes,
+		Version: 2,
+		Providers: []security.ProviderConfig{
+			{Provider: debrid.ProviderRealDebrid, APIKey: rawRDKey},
+			{Provider: debrid.ProviderTorBox, APIKey: rawTBKey},
+		},
+		AllowUncached:  false,
+		P2PFallback:    true,
+		Seed:           security.SeedYes,
+		PixeldrainMode: security.PixeldrainFallback,
 	})
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
 
-	t.Run("valid token masks key and hides raw secret", func(t *testing.T) {
+	t.Run("valid token masks keys and hides raw secrets", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/c/"+token+"/configure", nil)
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
@@ -178,16 +219,26 @@ func TestEditConfigurePage(t *testing.T) {
 			t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
 		}
 		body := rec.Body.String()
-		if strings.Contains(body, rawKey) {
-			t.Fatalf("raw TorBox key leaked in edit page body")
+		if strings.Contains(body, rawTBKey) || strings.Contains(body, rawRDKey) {
+			t.Fatalf("raw provider key leaked in edit page body")
 		}
-		if !strings.Contains(body, "9876") {
-			t.Fatalf("expected masked key suffix in edit page body")
+		for _, want := range []string{
+			"••••9876",
+			"••••4321",
+			`name="keep_existing_realdebrid"`,
+			`name="keep_existing_torbox"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("edit page missing %q", want)
+			}
+		}
+		if strings.Index(body, `data-provider-card="realdebrid"`) > strings.Index(body, `data-provider-card="torbox"`) {
+			t.Fatalf("expected realdebrid card rendered before torbox card")
 		}
 	})
 
 	t.Run("invalid token returns 403", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/c/v1e.invalid.sig/configure", nil)
+		req := httptest.NewRequest(http.MethodGet, "/c/v2e.invalid.sig/configure", nil)
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
 
@@ -201,24 +252,74 @@ func TestVerifyEndpoint(t *testing.T) {
 	const rawKey = "tb_verify_secret_4321"
 	cases := []struct {
 		name      string
-		key       string
-		verifyErr error
+		form      url.Values
+		provider  *fakeDebrid
 		wantSub   string
-		noLeak    bool
+		noLeakKey string
 	}{
-		{name: "empty key", key: "   ", wantSub: "Enter a TorBox API key first"},
-		{name: "valid key", key: rawKey, verifyErr: nil, wantSub: "verified", noLeak: true},
-		{name: "unauthorized", key: rawKey, verifyErr: debrid.ErrUnauthorized, wantSub: "Invalid TorBox API key", noLeak: true},
-		{name: "rate limited", key: rawKey, verifyErr: debrid.ErrRateLimited, wantSub: "rate limit", noLeak: true},
-		{name: "upstream error scrubs key", key: rawKey, verifyErr: errors.New("upstream failed with " + rawKey + " and <script>alert(1)</script>"), wantSub: "[REDACTED]", noLeak: true},
+		{
+			name:     "empty key torbox fallback",
+			form:     url.Values{"torbox_key": {"   "}},
+			provider: &fakeDebrid{name: debrid.ProviderTorBox, code: "TB"},
+			wantSub:  "Enter a TorBox API key first",
+		},
+		{
+			name:      "valid torbox key via legacy param",
+			form:      url.Values{"torbox_key": {rawKey}},
+			provider:  &fakeDebrid{name: debrid.ProviderTorBox, code: "TB"},
+			wantSub:   "TorBox API key verified",
+			noLeakKey: rawKey,
+		},
+		{
+			name:      "valid realdebrid key via provider+api_key",
+			form:      url.Values{"provider": {debrid.ProviderRealDebrid}, "api_key": {"rd_secret_1234"}},
+			provider:  &fakeDebrid{name: debrid.ProviderRealDebrid, code: "RD"},
+			wantSub:   "Real-Debrid API key verified",
+			noLeakKey: "rd_secret_1234",
+		},
+		{
+			name:      "valid key via key_<provider>",
+			form:      url.Values{"provider": {debrid.ProviderAllDebrid}, "key_alldebrid": {"ad_secret_1234"}},
+			provider:  &fakeDebrid{name: debrid.ProviderAllDebrid, code: "AD"},
+			wantSub:   "AllDebrid API key verified",
+			noLeakKey: "ad_secret_1234",
+		},
+		{
+			name:      "unauthorized",
+			form:      url.Values{"provider": {debrid.ProviderTorBox}, "api_key": {rawKey}},
+			provider:  &fakeDebrid{name: debrid.ProviderTorBox, code: "TB", verifyErr: debrid.ErrUnauthorized},
+			wantSub:   "Invalid TorBox API key",
+			noLeakKey: rawKey,
+		},
+		{
+			name:      "rate limited",
+			form:      url.Values{"provider": {debrid.ProviderTorBox}, "api_key": {rawKey}},
+			provider:  &fakeDebrid{name: debrid.ProviderTorBox, code: "TB", verifyErr: debrid.ErrRateLimited},
+			wantSub:   "rate limit",
+			noLeakKey: rawKey,
+		},
+		{
+			name:      "unsupported provider",
+			form:      url.Values{"provider": {"unknown"}, "api_key": {rawKey}},
+			provider:  &fakeDebrid{name: debrid.ProviderTorBox, code: "TB"},
+			wantSub:   "Unsupported debrid provider",
+			noLeakKey: rawKey,
+		},
+		{
+			name:      "upstream error scrubs key and escapes HTML",
+			form:      url.Values{"provider": {debrid.ProviderTorBox}, "api_key": {rawKey}},
+			provider:  &fakeDebrid{name: debrid.ProviderTorBox, code: "TB", verifyErr: errors.New("upstream failed with " + rawKey + " and <script>alert(1)</script>")},
+			wantSub:   "[REDACTED]",
+			noLeakKey: rawKey,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h, _ := newTestHandler(t, nil, "", &fakeDebrid{verifyErr: tc.verifyErr}, nil)
+			h, _ := newTestHandler(t, nil, "", tc.provider, nil)
 			r := newTestRouter(t, h)
 
-			rec := postForm(r, "/api/configure/verify", url.Values{"torbox_key": {tc.key}})
+			rec := postForm(r, "/api/configure/verify", tc.form)
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200", rec.Code)
 			}
@@ -226,7 +327,7 @@ func TestVerifyEndpoint(t *testing.T) {
 			if !strings.Contains(strings.ToLower(body), strings.ToLower(tc.wantSub)) {
 				t.Fatalf("body %q missing %q", body, tc.wantSub)
 			}
-			if tc.noLeak && strings.Contains(body, rawKey) {
+			if tc.noLeakKey != "" && strings.Contains(body, tc.noLeakKey) {
 				t.Fatalf("raw key leaked in verify response: %q", body)
 			}
 			if strings.Contains(body, "<script>") {
@@ -237,23 +338,24 @@ func TestVerifyEndpoint(t *testing.T) {
 }
 
 func TestGenerateEndpoint(t *testing.T) {
-	t.Run("keyless P2P plain v1p token", func(t *testing.T) {
+	t.Run("keyless P2P plain v2p token", func(t *testing.T) {
 		h, codec := newTestHandler(t, nil, "", &fakeDebrid{}, nil)
 		r := newTestRouter(t, h)
 
 		rec := postForm(r, "/api/configure/generate", url.Values{
-			"allow_uncached": {"on"},
-			"p2p_fallback":   {""},
-			"seed":           {"2"},
+			"allow_uncached":  {"on"},
+			"p2p_fallback":    {""},
+			"seed":            {"2"},
+			"pixeldrain_mode": {"fallback"},
 		})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
 		}
 		body := rec.Body.String()
-		if !strings.Contains(body, "v1p.") {
-			t.Fatalf("expected v1p. token in body: %s", body)
+		if !strings.Contains(body, "v2p.") {
+			t.Fatalf("expected v2p. token in body: %s", body)
 		}
-		if !strings.Contains(body, "stremio://onepace.example.com/c/v1p.") {
+		if !strings.Contains(body, "stremio://onepace.example.com/c/v2p.") {
 			t.Fatalf("expected stremio:// URL in body: %s", body)
 		}
 		if !strings.Contains(body, "Keyless P2P") {
@@ -270,9 +372,56 @@ func TestGenerateEndpoint(t *testing.T) {
 		if cfg.Seed != security.SeedYes {
 			t.Fatalf("Seed = %d, want %d", cfg.Seed, security.SeedYes)
 		}
+		if cfg.PixeldrainMode != security.PixeldrainFallback {
+			t.Fatalf("PixeldrainMode = %q, want fallback", cfg.PixeldrainMode)
+		}
 	})
 
-	t.Run("encrypted v1e and HMAC signed with password enforcement", func(t *testing.T) {
+	t.Run("multi-provider priority stacking and stamp label", func(t *testing.T) {
+		reg := debrid.NewRegistry(
+			&fakeDebrid{name: debrid.ProviderTorBox, code: "TB"},
+			&fakeDebrid{name: debrid.ProviderRealDebrid, code: "RD"},
+		)
+		h, codec := newTestHandlerWithRegistry(t, newTestSecret(t), "", reg, nil)
+		r := newTestRouter(t, h)
+
+		rec := postForm(r, "/api/configure/generate", url.Values{
+			"provider_order":  {debrid.ProviderRealDebrid, debrid.ProviderTorBox},
+			"key_realdebrid":  {"rd_secret_1111"},
+			"key_torbox":      {"tb_secret_2222"},
+			"allow_uncached":  {"on"},
+			"p2p_fallback":    {"on"},
+			"pixeldrain_mode": {"off"},
+			"seed":            {"1"},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "Real-Debrid → TorBox + P2P") {
+			t.Fatalf("expected priority stamp in body: %s", body)
+		}
+		if strings.Contains(body, "rd_secret_1111") || strings.Contains(body, "tb_secret_2222") {
+			t.Fatalf("raw keys leaked in response")
+		}
+		tok := extractToken(t, body)
+		if !strings.HasPrefix(tok, "v2e.") {
+			t.Fatalf("token = %q, want v2e.", tok)
+		}
+		cfg, err := codec.Decode(tok)
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+		eps := cfg.EffectiveProviders()
+		if len(eps) != 2 || eps[0].Provider != debrid.ProviderRealDebrid || eps[1].Provider != debrid.ProviderTorBox {
+			t.Fatalf("unexpected provider order: %+v", eps)
+		}
+		if cfg.PixeldrainMode != security.PixeldrainOff {
+			t.Fatalf("PixeldrainMode = %q, want off", cfg.PixeldrainMode)
+		}
+	})
+
+	t.Run("encrypted v2e and HMAC signed with password enforcement", func(t *testing.T) {
 		const rawKey = "tb_gen_secret_5555"
 		h, codec := newTestHandler(t, newTestSecret(t), "correct-horse", &fakeDebrid{}, nil)
 		r := newTestRouter(t, h)
@@ -292,7 +441,7 @@ func TestGenerateEndpoint(t *testing.T) {
 			t.Fatalf("wrong password status = %d, want 401", rec.Code)
 		}
 
-		// Correct password -> 200 with v1e.<payload>.<sig>
+		// Correct password -> 200 with v2e.<payload>.<sig>
 		rec = postForm(r, "/api/configure/generate", url.Values{
 			"torbox_key":     {rawKey},
 			"addon_password": {"correct-horse"},
@@ -309,8 +458,8 @@ func TestGenerateEndpoint(t *testing.T) {
 			t.Fatalf("expected TorBox Only mode label in body: %s", body)
 		}
 		token := extractToken(t, body)
-		if !strings.HasPrefix(token, "v1e.") {
-			t.Fatalf("token = %q, want v1e. prefix", token)
+		if !strings.HasPrefix(token, "v2e.") {
+			t.Fatalf("token = %q, want v2e. prefix", token)
 		}
 		if parts := strings.Split(token, "."); len(parts) != 3 {
 			t.Fatalf("signed token parts = %d, want 3", len(parts))
@@ -319,19 +468,23 @@ func TestGenerateEndpoint(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Decode: %v", err)
 		}
-		if cfg.TorBoxKey != rawKey {
-			t.Fatalf("decoded key mismatch")
+		if k, ok := cfg.ProviderKey(debrid.ProviderTorBox); !ok || k != rawKey {
+			t.Fatalf("decoded key mismatch: (%q, %v)", k, ok)
 		}
 	})
 
-	t.Run("keep existing key edit flow", func(t *testing.T) {
-		const rawKey = "tb_keep_me_7777"
+	t.Run("keep existing providers edit flow with override and drop", func(t *testing.T) {
+		const rawTBKey = "tb_keep_me_7777"
+		const rawRDKey = "rd_keep_me_8888"
 		h, codec := newTestHandler(t, newTestSecret(t), "pw", &fakeDebrid{}, nil)
 		r := newTestRouter(t, h)
 
 		origToken, err := codec.Encode(security.UserConfig{
-			Version:       1,
-			TorBoxKey:     rawKey,
+			Version: 2,
+			Providers: []security.ProviderConfig{
+				{Provider: debrid.ProviderTorBox, APIKey: rawTBKey},
+				{Provider: debrid.ProviderRealDebrid, APIKey: rawRDKey},
+			},
 			AllowUncached: true,
 			P2PFallback:   true,
 			Seed:          security.SeedAuto,
@@ -340,13 +493,16 @@ func TestGenerateEndpoint(t *testing.T) {
 			t.Fatalf("Encode: %v", err)
 		}
 
+		// Keep RD (reordered first), override TB with new key.
 		rec := postForm(r, "/api/configure/generate", url.Values{
-			"keep_existing_key": {"on"},
-			"existing_token":    {origToken},
-			"allow_uncached":    {""},
-			"p2p_fallback":      {"on"},
-			"seed":              {"2"},
-			"addon_password":    {"pw"},
+			"provider_order":           {debrid.ProviderRealDebrid, debrid.ProviderTorBox},
+			"keep_existing_realdebrid": {"on"},
+			"key_torbox":               {"tb_replaced_9999"},
+			"existing_token":           {origToken},
+			"allow_uncached":           {""},
+			"p2p_fallback":             {"on"},
+			"seed":                     {"2"},
+			"addon_password":           {"pw"},
 		})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
@@ -356,20 +512,36 @@ func TestGenerateEndpoint(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Decode: %v", err)
 		}
-		if cfg.TorBoxKey != rawKey {
-			t.Fatalf("expected existing key to be preserved")
+		eps := cfg.EffectiveProviders()
+		if len(eps) != 2 || eps[0].Provider != debrid.ProviderRealDebrid || eps[0].APIKey != rawRDKey || eps[1].APIKey != "tb_replaced_9999" {
+			t.Fatalf("unexpected updated providers: %+v", eps)
 		}
-		if cfg.AllowUncached {
-			t.Fatalf("expected AllowUncached=false")
-		}
-		if !cfg.P2PFallback || cfg.Seed != security.SeedYes {
+		if cfg.AllowUncached || !cfg.P2PFallback || cfg.Seed != security.SeedYes {
 			t.Fatalf("unexpected updated options: %+v", cfg)
+		}
+
+		// Drop RD by unchecking keep_existing_realdebrid, keep TB via legacy keep_existing_key.
+		rec = postForm(r, "/api/configure/generate", url.Values{
+			"provider_order":       {debrid.ProviderRealDebrid, debrid.ProviderTorBox},
+			"keep_existing_torbox": {"on"},
+			"existing_token":       {origToken},
+			"addon_password":       {"pw"},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("drop status = %d, want 200", rec.Code)
+		}
+		cfg2, err := codec.Decode(extractToken(t, rec.Body.String()))
+		if err != nil {
+			t.Fatalf("Decode2: %v", err)
+		}
+		if len(cfg2.EffectiveProviders()) != 1 || cfg2.EffectiveProviders()[0].Provider != debrid.ProviderTorBox {
+			t.Fatalf("expected only TorBox retained, got %+v", cfg2.EffectiveProviders())
 		}
 
 		// Tampered existing token -> 403
 		rec = postForm(r, "/api/configure/generate", url.Values{
 			"keep_existing_key": {"on"},
-			"existing_token":    {"v1e.tampered.sig"},
+			"existing_token":    {"v2e.tampered.sig"},
 			"addon_password":    {"pw"},
 		})
 		if rec.Code != http.StatusForbidden {
@@ -449,7 +621,6 @@ func TestUIAssetsAndTraversal(t *testing.T) {
 func TestXSSEscapingOnErrorBanner(t *testing.T) {
 	h, _ := newTestHandler(t, nil, "", &fakeDebrid{}, nil)
 	svc := h.Service
-	// Use a valid request with a malicious URL base containing <script>
 	req := httptest.NewRequest(http.MethodPost, "/api/configure/generate", strings.NewReader(""))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	h.PublicURL = ""
@@ -465,8 +636,7 @@ func TestXSSEscapingOnErrorBanner(t *testing.T) {
 		t.Fatalf("unescaped <script> leaked in generate output: %s", rec.Body.String())
 	}
 
-	// Verify escaping in VerifyBadge directly as well.
-	badge := svc.Verify(context.Background(), "tb_<script>alert(1)</script>")
+	badge := svc.Verify(context.Background(), debrid.ProviderTorBox, "tb_<script>alert(1)</script>")
 	_ = badge
 }
 

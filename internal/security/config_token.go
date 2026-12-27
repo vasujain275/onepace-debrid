@@ -7,16 +7,23 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
+
+	"github.com/vasujain275/onepace-debrid/internal/debrid"
 )
 
 const (
-	configVersion    = 1
-	prefixEncrypted  = "v1e"
-	prefixPlain      = "v1p"
-	secretKeySize    = 32
-	gcmNonceSize     = 12
-	maxTorBoxKeySize = 256
+	configVersion      = 2
+	v1ConfigVersion    = 1
+	prefixV1Encrypted  = "v1e"
+	prefixV1Plain      = "v1p"
+	prefixEncrypted    = "v2e"
+	prefixPlain        = "v2p"
+	secretKeySize      = 32
+	gcmNonceSize       = 12
+	maxProviderKeySize = 256
+	maxProviders       = 5
 )
 
 // SeedMode mirrors TorBox seeding options.
@@ -28,33 +35,96 @@ const (
 	SeedNo   SeedMode = 3
 )
 
+// PixeldrainMode constants control when direct Pixeldrain streams are emitted.
+const (
+	PixeldrainAlways   = "always"
+	PixeldrainFallback = "fallback"
+	PixeldrainOff      = "off"
+)
+
+// ProviderConfig pairs a debrid provider ID with its API key in priority order.
+type ProviderConfig struct {
+	Provider string `json:"p"`
+	APIKey   string `json:"k"`
+}
+
 // UserConfig is encoded inside stateless /c/{token}/... URLs.
 type UserConfig struct {
-	Version       int      `json:"v"`
-	TorBoxKey     string   `json:"tb,omitempty"`
-	AllowUncached bool     `json:"u"`
-	P2PFallback   bool     `json:"p2p"`
-	Seed          SeedMode `json:"s"`
+	Version        int              `json:"v"`
+	TorBoxKey      string           `json:"tb,omitempty"` // Legacy v1 field; migrated into Providers on Decode/Validate.
+	Providers      []ProviderConfig `json:"ps,omitempty"`
+	AllowUncached  bool             `json:"u"`
+	P2PFallback    bool             `json:"p2p"`
+	Seed           SeedMode         `json:"s"`
+	PixeldrainMode string           `json:"pd,omitempty"`
+}
+
+// MaskedProvider exposes non-secret provider metadata and a masked API key preview.
+type MaskedProvider struct {
+	Provider    string
+	DisplayName string
+	MaskedKey   string
 }
 
 // EditableConfig exposes non-secret configuration fields for the configure UI.
 type EditableConfig struct {
-	Version       int
-	HasTorBoxKey  bool
-	MaskedKey     string
-	AllowUncached bool
-	P2PFallback   bool
-	Seed          SeedMode
+	Version         int
+	HasTorBoxKey    bool
+	MaskedKey       string
+	MaskedProviders []MaskedProvider
+	AllowUncached   bool
+	P2PFallback     bool
+	Seed            SeedMode
+	PixeldrainMode  string
 }
 
-// DefaultUserConfig returns the default v1 user configuration.
+// DefaultUserConfig returns the default v2 user configuration.
 func DefaultUserConfig() UserConfig {
 	return UserConfig{
-		Version:       configVersion,
-		AllowUncached: true,
-		P2PFallback:   true,
-		Seed:          SeedAuto,
+		Version:        configVersion,
+		AllowUncached:  true,
+		P2PFallback:    true,
+		Seed:           SeedAuto,
+		PixeldrainMode: PixeldrainAlways,
 	}
+}
+
+// EffectiveProviders returns the ordered debrid providers configured by the user,
+// falling back to legacy TorBoxKey if Providers is empty.
+func (c UserConfig) EffectiveProviders() []ProviderConfig {
+	if len(c.Providers) > 0 {
+		return slices.Clone(c.Providers)
+	}
+	if tb := strings.TrimSpace(c.TorBoxKey); tb != "" {
+		return []ProviderConfig{{
+			Provider: debrid.ProviderTorBox,
+			APIKey:   tb,
+		}}
+	}
+	return nil
+}
+
+// EffectivePixeldrainMode returns the normalized Pixeldrain display mode, defaulting to "always".
+func (c UserConfig) EffectivePixeldrainMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.PixeldrainMode)) {
+	case PixeldrainFallback:
+		return PixeldrainFallback
+	case PixeldrainOff:
+		return PixeldrainOff
+	default:
+		return PixeldrainAlways
+	}
+}
+
+// ProviderKey returns the configured API key for providerID if present.
+func (c UserConfig) ProviderKey(providerID string) (string, bool) {
+	want := strings.ToLower(strings.TrimSpace(providerID))
+	for _, p := range c.EffectiveProviders() {
+		if strings.ToLower(strings.TrimSpace(p.Provider)) == want {
+			return p.APIKey, true
+		}
+	}
+	return "", false
 }
 
 // ParseSecret decodes a standard base64 32-byte CONFIG_SECRET value.
@@ -71,20 +141,88 @@ func ParseSecret(b64 string) ([]byte, error) {
 	return decoded, nil
 }
 
-// Validate normalizes and validates a UserConfig.
+// Validate normalizes, migrates v1 fields, and validates a UserConfig.
 func (c *UserConfig) Validate() error {
-	c.TorBoxKey = strings.TrimSpace(c.TorBoxKey)
-	if c.Version != configVersion {
+	if c.Version != v1ConfigVersion && c.Version != configVersion {
 		return fmt.Errorf("%w: unsupported version", ErrInvalidConfig)
 	}
+
+	c.TorBoxKey = strings.TrimSpace(c.TorBoxKey)
+	if len(c.TorBoxKey) > maxProviderKeySize {
+		return fmt.Errorf("%w: key exceeds maximum length", ErrInvalidConfig)
+	}
+
+	// Migrate legacy v1 TorBoxKey into Providers.
+	if c.TorBoxKey != "" {
+		hasTB := false
+		for _, p := range c.Providers {
+			if strings.ToLower(strings.TrimSpace(p.Provider)) == debrid.ProviderTorBox {
+				hasTB = true
+				break
+			}
+		}
+		if hasTB {
+			return fmt.Errorf("%w: duplicate provider", ErrInvalidConfig)
+		}
+		migrated := make([]ProviderConfig, 0, len(c.Providers)+1)
+		migrated = append(migrated, ProviderConfig{
+			Provider: debrid.ProviderTorBox,
+			APIKey:   c.TorBoxKey,
+		})
+		migrated = append(migrated, c.Providers...)
+		c.Providers = migrated
+		c.TorBoxKey = ""
+	}
+	c.Version = configVersion
+
+	if len(c.Providers) > maxProviders {
+		return fmt.Errorf("%w: too many providers", ErrInvalidConfig)
+	}
+
+	if len(c.Providers) > 0 {
+		seen := make(map[string]struct{}, len(c.Providers))
+		normalized := make([]ProviderConfig, 0, len(c.Providers))
+		for _, p := range c.Providers {
+			id := strings.ToLower(strings.TrimSpace(p.Provider))
+			if _, ok := debrid.ProviderMetaFor(id); !ok {
+				return fmt.Errorf("%w: unsupported provider", ErrInvalidConfig)
+			}
+			if _, dup := seen[id]; dup {
+				return fmt.Errorf("%w: duplicate provider", ErrInvalidConfig)
+			}
+			seen[id] = struct{}{}
+
+			key := strings.TrimSpace(p.APIKey)
+			if key == "" {
+				return fmt.Errorf("%w: empty provider key", ErrInvalidConfig)
+			}
+			if len(key) > maxProviderKeySize {
+				return fmt.Errorf("%w: key exceeds maximum length", ErrInvalidConfig)
+			}
+			normalized = append(normalized, ProviderConfig{
+				Provider: id,
+				APIKey:   key,
+			})
+		}
+		c.Providers = normalized
+	} else {
+		c.Providers = nil
+	}
+
 	if c.Seed != SeedAuto && c.Seed != SeedYes && c.Seed != SeedNo {
 		return fmt.Errorf("%w: invalid seed mode", ErrInvalidConfig)
 	}
-	if len(c.TorBoxKey) > maxTorBoxKeySize {
-		return fmt.Errorf("%w: key exceeds maximum length", ErrInvalidConfig)
+
+	pd := strings.ToLower(strings.TrimSpace(c.PixeldrainMode))
+	switch pd {
+	case "", PixeldrainAlways, PixeldrainFallback, PixeldrainOff:
+		c.PixeldrainMode = pd
+	default:
+		return fmt.Errorf("%w: invalid pixeldrain mode", ErrInvalidConfig)
 	}
+
 	// Keyless installs default to P2P fallback so they stay usable.
-	if c.TorBoxKey == "" {
+	if len(c.Providers) == 0 {
 		c.P2PFallback = true
 	}
 	return nil
@@ -98,7 +236,7 @@ type ConfigCodec struct {
 }
 
 // NewConfigCodec constructs a ConfigCodec.
-// secret must be empty (plaintext v1p mode) or exactly 32 bytes (AES-256-GCM v1e mode).
+// secret must be empty (plaintext v2p mode) or exactly 32 bytes (AES-256-GCM v2e mode).
 func NewConfigCodec(secret []byte, addonPassword string) (*ConfigCodec, error) {
 	if len(secret) != 0 && len(secret) != secretKeySize {
 		return nil, ErrInvalidSecret
@@ -142,7 +280,7 @@ func (c *ConfigCodec) VerifyPassword(candidate string) bool {
 	return constantTimePasswordMatch(c.addonPassword, candidate)
 }
 
-// Encode validates and serializes cfg into a URL-safe token.
+// Encode validates and serializes cfg into a URL-safe v2 token.
 func (c *ConfigCodec) Encode(cfg UserConfig) (string, error) {
 	if err := cfg.Validate(); err != nil {
 		return "", err
@@ -170,7 +308,7 @@ func (c *ConfigCodec) Encode(cfg UserConfig) (string, error) {
 	return payloadPart, nil
 }
 
-// Decode verifies, decrypts (if enabled), unmarshals, and validates a config token.
+// Decode verifies, decrypts (if enabled), unmarshals, migrates, and validates a v1 or v2 config token.
 func (c *ConfigCodec) Decode(token string) (UserConfig, error) {
 	parts := strings.Split(token, ".")
 	if c.PasswordRequired() {
@@ -186,16 +324,26 @@ func (c *ConfigCodec) Decode(token string) (UserConfig, error) {
 	}
 
 	prefix, body := parts[0], parts[1]
+	var expectedWireVersion int
 	if c.Encrypted() {
-		// Reject plaintext v1p tokens when encryption is enabled to prevent downgrade.
-		if prefix != prefixEncrypted {
+		// Reject plaintext v*p tokens when encryption is enabled to prevent downgrade.
+		switch prefix {
+		case prefixV1Encrypted:
+			expectedWireVersion = v1ConfigVersion
+		case prefixEncrypted:
+			expectedWireVersion = configVersion
+		default:
 			return UserConfig{}, ErrInvalidToken
 		}
 	} else {
-		if prefix == prefixEncrypted {
+		switch prefix {
+		case prefixV1Encrypted, prefixEncrypted:
 			return UserConfig{}, ErrDecryptionFailed
-		}
-		if prefix != prefixPlain {
+		case prefixV1Plain:
+			expectedWireVersion = v1ConfigVersion
+		case prefixPlain:
+			expectedWireVersion = configVersion
+		default:
 			return UserConfig{}, ErrInvalidToken
 		}
 	}
@@ -220,29 +368,57 @@ func (c *ConfigCodec) Decode(token string) (UserConfig, error) {
 	if err := json.Unmarshal(plaintext, &cfg); err != nil {
 		return UserConfig{}, ErrInvalidConfig
 	}
+	if cfg.Version != expectedWireVersion {
+		return UserConfig{}, fmt.Errorf("%w: token version mismatch", ErrInvalidConfig)
+	}
 	if err := cfg.Validate(); err != nil {
 		return UserConfig{}, err
 	}
 	return cfg, nil
 }
 
-// DecodeForEdit decodes token and returns only non-secret fields plus a masked key preview.
+// DecodeForEdit decodes token and returns only non-secret fields plus masked key previews.
 func (c *ConfigCodec) DecodeForEdit(token string) (EditableConfig, error) {
 	cfg, err := c.Decode(token)
 	if err != nil {
 		return EditableConfig{}, err
 	}
+
+	providers := cfg.EffectiveProviders()
+	maskedProviders := make([]MaskedProvider, 0, len(providers))
+	var hasTB bool
+	var maskedTB string
+
+	for _, p := range providers {
+		masked := maskProviderKey(p.APIKey)
+		display := p.Provider
+		if meta, ok := debrid.ProviderMetaFor(p.Provider); ok {
+			display = meta.DisplayName
+		}
+		maskedProviders = append(maskedProviders, MaskedProvider{
+			Provider:    p.Provider,
+			DisplayName: display,
+			MaskedKey:   masked,
+		})
+		if p.Provider == debrid.ProviderTorBox {
+			hasTB = true
+			maskedTB = masked
+		}
+	}
+
 	return EditableConfig{
-		Version:       cfg.Version,
-		HasTorBoxKey:  cfg.TorBoxKey != "",
-		MaskedKey:     maskTorBoxKey(cfg.TorBoxKey),
-		AllowUncached: cfg.AllowUncached,
-		P2PFallback:   cfg.P2PFallback,
-		Seed:          cfg.Seed,
+		Version:         cfg.Version,
+		HasTorBoxKey:    hasTB,
+		MaskedKey:       maskedTB,
+		MaskedProviders: maskedProviders,
+		AllowUncached:   cfg.AllowUncached,
+		P2PFallback:     cfg.P2PFallback,
+		Seed:            cfg.Seed,
+		PixeldrainMode:  cfg.EffectivePixeldrainMode(),
 	}, nil
 }
 
-func maskTorBoxKey(key string) string {
+func maskProviderKey(key string) string {
 	if key == "" {
 		return ""
 	}

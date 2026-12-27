@@ -2,6 +2,8 @@ package addon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,6 +11,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/vasujain275/onepace-debrid/internal/catalog"
 	"github.com/vasujain275/onepace-debrid/internal/debrid"
@@ -16,9 +20,14 @@ import (
 	"github.com/vasujain275/onepace-debrid/internal/security"
 )
 
+const (
+	torrentListCacheTTL        = 30 * time.Second
+	defaultListCacheMaxEntries = 1024
+)
+
 var (
-	// ErrKeyRequired indicates a debrid playback request lacked a TorBox API key.
-	ErrKeyRequired = errors.New("addon: torbox api key required")
+	// ErrKeyRequired indicates a debrid playback request lacked a configured API key for the provider.
+	ErrKeyRequired = errors.New("addon: debrid api key required")
 	// ErrNotFound indicates the requested episode or stream variant does not exist.
 	ErrNotFound = errors.New("addon: stream variant not found")
 )
@@ -31,8 +40,8 @@ var readyStates = map[string]bool{
 	"paused":    true,
 }
 
-// streamIDPrefixes lists all 37 arc prefixes from config/arcs.json with trailing "_".
-var streamIDPrefixes = []string{
+// defaultStreamIDPrefixes lists the fallback arc prefixes from config/arcs.json with trailing "_".
+var defaultStreamIDPrefixes = []string{
 	"AL_",
 	"AM_",
 	"AR_",
@@ -72,15 +81,150 @@ var streamIDPrefixes = []string{
 	"ZO_",
 }
 
+type createCall struct {
+	done chan struct{}
+	val  *debrid.TorrentInfo
+	err  error
+}
+
+type createSingleflight struct {
+	mu    sync.Mutex
+	calls map[string]*createCall
+}
+
+func (g *createSingleflight) Do(ctx context.Context, key string, fn func() (*debrid.TorrentInfo, error)) (*debrid.TorrentInfo, error) {
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = make(map[string]*createCall)
+	}
+	if call, ok := g.calls[key]; ok {
+		g.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.val, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &createCall{done: make(chan struct{})}
+	g.calls[key] = call
+	g.mu.Unlock()
+
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				call.val = nil
+				call.err = fmt.Errorf("addon: create singleflight panic: %v", r)
+			}
+			g.mu.Lock()
+			delete(g.calls, key)
+			close(call.done)
+			g.mu.Unlock()
+		}()
+		call.val, call.err = fn()
+	}()
+
+	select {
+	case <-call.done:
+		return call.val, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+type torrentListEntry struct {
+	torrents  []debrid.TorrentInfo
+	expiresAt time.Time
+}
+
+type torrentListCache struct {
+	mu         sync.Mutex
+	entries    map[string]torrentListEntry
+	maxEntries int
+}
+
+func (c *torrentListCache) cap() int {
+	if c.maxEntries > 0 {
+		return c.maxEntries
+	}
+	return defaultListCacheMaxEntries
+}
+
+func (c *torrentListCache) Get(key string, now time.Time) ([]debrid.TorrentInfo, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return nil, false
+	}
+	entry, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(c.entries, key)
+		return nil, false
+	}
+	return slices.Clone(entry.torrents), true
+}
+
+func (c *torrentListCache) Set(key string, torrents []debrid.TorrentInfo, expiresAt time.Time, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]torrentListEntry)
+	}
+	maxCap := c.cap()
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= maxCap {
+		for k, e := range c.entries {
+			if !now.Before(e.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+		for len(c.entries) >= maxCap {
+			var (
+				oldestKey string
+				oldestExp time.Time
+				found     bool
+			)
+			for k, e := range c.entries {
+				if !found || e.expiresAt.Before(oldestExp) || (e.expiresAt.Equal(oldestExp) && k < oldestKey) {
+					oldestKey = k
+					oldestExp = e.expiresAt
+					found = true
+				}
+			}
+			if !found {
+				break
+			}
+			delete(c.entries, oldestKey)
+		}
+	}
+	c.entries[key] = torrentListEntry{
+		torrents:  slices.Clone(torrents),
+		expiresAt: expiresAt,
+	}
+}
+
+func (c *torrentListCache) Invalidate(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries != nil {
+		delete(c.entries, key)
+	}
+}
+
 // Service implements Stremio addon manifest, catalog, meta, stream, and playback logic.
 type Service struct {
 	Store           *catalog.Store
-	Debrid          debrid.Provider
+	Debrid          *debrid.Registry
 	Cache           *debrid.Cache
 	Codec           *security.ConfigCodec
 	Logger          *slog.Logger
 	Version         string
 	SubtitleBaseURL string
+
+	createGroup createSingleflight
+	listCache   torrentListCache
 }
 
 // Manifest builds the Stremio addon manifest for the given install state.
@@ -89,12 +233,12 @@ func (s *Service) Manifest(cfg *security.UserConfig, passwordRequired bool) Mani
 		ID:          ManifestID,
 		Version:     normalizeVersion(s.Version),
 		Name:        "One Pace Debrid",
-		Description: "One Pace & One Piece Kai with TorBox debrid and optional P2P fallback.",
+		Description: "One Pace & One Piece Kai with multi-debrid support and optional P2P fallback.",
 		Types:       []string{"series"},
 		Resources: []any{
 			"catalog",
 			ManifestResource{Name: "meta", Types: []string{"series"}, IDPrefixes: []string{"onepace"}},
-			ManifestResource{Name: "stream", Types: []string{"series"}, IDPrefixes: slices.Clone(streamIDPrefixes)},
+			ManifestResource{Name: "stream", Types: []string{"series"}, IDPrefixes: s.streamIDPrefixes()},
 		},
 		Catalogs: []ManifestCatalog{
 			{
@@ -113,6 +257,31 @@ func (s *Service) Manifest(cfg *security.UserConfig, passwordRequired bool) Mani
 	}
 }
 
+func (s *Service) streamIDPrefixes() []string {
+	if s.Store != nil {
+		ids := s.Store.EpisodeIDs()
+		seen := make(map[string]struct{})
+		var derived []string
+		for _, id := range ids {
+			idx := strings.IndexByte(id, '_')
+			if idx <= 0 {
+				continue
+			}
+			prefix := id[:idx+1]
+			if _, ok := seen[prefix]; ok {
+				continue
+			}
+			seen[prefix] = struct{}{}
+			derived = append(derived, prefix)
+		}
+		if len(derived) > 0 {
+			slices.Sort(derived)
+			return derived
+		}
+	}
+	return slices.Clone(defaultStreamIDPrefixes)
+}
+
 // Catalog returns the series catalog filtered by optional search query.
 func (s *Service) Catalog(search string) catalog.CatalogResponse {
 	return s.Store.Catalog(search)
@@ -123,7 +292,7 @@ func (s *Service) Meta() catalog.MetaResponse {
 	return s.Store.Meta()
 }
 
-// Streams builds ordered TorBox and/or P2P stream entries for episodeID.
+// Streams builds ordered debrid, Pixeldrain, and/or P2P stream entries for episodeID.
 func (s *Service) Streams(ctx context.Context, episodeID string, cfg security.UserConfig, baseURL, token string) (StreamResponse, error) {
 	ep, ok := s.Store.Episode(episodeID)
 	if !ok {
@@ -138,61 +307,74 @@ func (s *Service) Streams(ctx context.Context, episodeID string, cfg security.Us
 		subBase = sb
 	}
 
-	useTorBox := cfg.TorBoxKey != "" && s.Debrid != nil
-	var (
-		cacheStatus map[string]bool
-		checkFailed bool
-	)
-	if useTorBox {
-		cacheStatus, checkFailed = s.checkCachedVariants(ctx, cfg.TorBoxKey, variants)
-		for _, v := range variants {
-			variantName := normalizeVariantName(v.Variant)
-			hash := normalizeHash(v.InfoHash)
-			isCached := cacheStatus[hash]
+	providers := cfg.EffectiveProviders()
+	hasCachedDebrid := false
 
-			if !checkFailed && !isCached && !cfg.AllowUncached {
+	if s.Debrid != nil {
+		for _, pc := range providers {
+			prov, ok := s.Debrid.Get(pc.Provider)
+			if !ok {
 				continue
 			}
 
-			label := "[TB DL]"
-			if checkFailed {
-				label = "[TB?]"
-			} else if isCached {
-				label = "[TB+]"
-			}
+			cacheStatus, checkFailed := s.checkCachedVariants(ctx, prov, pc.APIKey, variants)
+			for _, v := range variants {
+				variantName := normalizeVariantName(v.Variant)
+				hash := normalizeHash(v.InfoHash)
+				isCached := cacheStatus[hash]
 
-			playURL := base + "/c/" + url.PathEscape(token) + "/play/" + url.PathEscape(ep.ID) + "?variant=" + url.QueryEscape(variantName)
+				if !checkFailed && !isCached && !cfg.AllowUncached {
+					continue
+				}
+
+				code := prov.Code()
+				label := "[" + code + " DL]"
+				if checkFailed {
+					label = "[" + code + "?]"
+				} else if isCached {
+					label = "[" + code + "+]"
+					hasCachedDebrid = true
+				}
+
+				playURL := base + "/c/" + url.PathEscape(token) + "/play/" + url.PathEscape(ep.ID) +
+					"?variant=" + url.QueryEscape(variantName) +
+					"&provider=" + url.QueryEscape(prov.Name())
+				streams = append(streams, StreamObject{
+					Name:      formatStreamName(label, v.Resolution),
+					Title:     formatStreamTitle(ep, v),
+					URL:       playURL,
+					Subtitles: rewriteSubtitles(subBase, v.Subtitles),
+					BehaviorHints: &StreamBehaviorHints{
+						BingeGroup: "onepace-debrid-" + prov.Name() + "-" + v.Source + "-" + variantName,
+						Filename:   v.FileName,
+					},
+				})
+			}
+		}
+	}
+
+	pdMode := cfg.EffectivePixeldrainMode()
+	emitPixeldrain := pdMode == security.PixeldrainAlways || (pdMode == security.PixeldrainFallback && !hasCachedDebrid)
+	if emitPixeldrain {
+		for _, v := range variants {
+			if !isValidPixeldrainID(v.PixeldrainID) {
+				continue
+			}
+			variantName := normalizeVariantName(v.Variant)
 			streams = append(streams, StreamObject{
-				Name:      formatStreamName(label, v.Resolution),
-				Title:     formatStreamTitle(ep, v),
-				URL:       playURL,
+				Name:      formatStreamName("[PD]", v.Resolution),
+				Title:     formatStreamTitle(ep, v, "Direct HTTPS (Pixeldrain)"),
+				URL:       "https://pixeldrain.net/api/file/" + v.PixeldrainID,
 				Subtitles: rewriteSubtitles(subBase, v.Subtitles),
 				BehaviorHints: &StreamBehaviorHints{
-					BingeGroup: "onepace-debrid-" + v.Source + "-" + variantName,
+					BingeGroup: "onepace-debrid-pd-" + v.Source + "-" + variantName,
 					Filename:   v.FileName,
 				},
 			})
 		}
 	}
 
-	for _, v := range variants {
-		if !isValidPixeldrainID(v.PixeldrainID) {
-			continue
-		}
-		variantName := normalizeVariantName(v.Variant)
-		streams = append(streams, StreamObject{
-			Name:      formatStreamName("[PD]", v.Resolution),
-			Title:     formatStreamTitle(ep, v, "Direct HTTPS (Pixeldrain)"),
-			URL:       "https://pixeldrain.net/api/file/" + v.PixeldrainID,
-			Subtitles: rewriteSubtitles(subBase, v.Subtitles),
-			BehaviorHints: &StreamBehaviorHints{
-				BingeGroup: "onepace-debrid-pd-" + v.Source + "-" + variantName,
-				Filename:   v.FileName,
-			},
-		})
-	}
-
-	if cfg.TorBoxKey == "" || cfg.P2PFallback {
+	if len(providers) == 0 || cfg.P2PFallback {
 		for _, v := range variants {
 			variantName := normalizeVariantName(v.Variant)
 			streams = append(streams, StreamObject{
@@ -208,24 +390,49 @@ func (s *Service) Streams(ctx context.Context, episodeID string, cfg security.Us
 				},
 			})
 		}
-	} else if checkFailed && len(streams) == 0 {
-		streams = append(streams, StreamObject{
-			Name:  "[TB?] One Pace",
-			Title: "TorBox cache check temporarily unavailable",
-		})
 	}
 
 	return StreamResponse{Streams: streams}, nil
 }
 
-// ResolvePlay ensures the requested variant exists in TorBox and returns a signed CDN URL,
-// or debrid.ErrNotReady when TorBox is still caching the torrent.
-func (s *Service) ResolvePlay(ctx context.Context, episodeID, variantName string, cfg security.UserConfig, userIP string) (string, error) {
-	if cfg.TorBoxKey == "" {
+// ResolvePlay ensures the requested variant exists on the selected debrid provider and returns
+// a signed CDN URL, or debrid.ErrNotReady when the provider is still caching the torrent.
+func (s *Service) ResolvePlay(ctx context.Context, episodeID, variantName, providerID string, cfg security.UserConfig, userIP string) (string, error) {
+	providers := cfg.EffectiveProviders()
+	if len(providers) == 0 {
 		return "", ErrKeyRequired
 	}
 	if s.Debrid == nil {
 		return "", errors.New("addon: debrid provider not configured")
+	}
+
+	selectedID := strings.ToLower(strings.TrimSpace(providerID))
+	var apiKey string
+	if selectedID == "" {
+		selectedID = providers[0].Provider
+		apiKey = providers[0].APIKey
+	} else {
+		var foundKey bool
+		for _, pc := range providers {
+			if pc.Provider == selectedID {
+				apiKey = pc.APIKey
+				foundKey = true
+				break
+			}
+		}
+		if !foundKey {
+			if _, supported := debrid.ProviderMetaFor(selectedID); !supported {
+				if _, registered := s.Debrid.Get(selectedID); !registered {
+					return "", debrid.ErrUnsupportedProvider
+				}
+			}
+			return "", ErrKeyRequired
+		}
+	}
+
+	prov, ok := s.Debrid.Get(selectedID)
+	if !ok {
+		return "", debrid.ErrUnsupportedProvider
 	}
 
 	v, ok := s.Store.Variant(episodeID, variantName)
@@ -234,38 +441,98 @@ func (s *Service) ResolvePlay(ctx context.Context, episodeID, variantName string
 	}
 
 	targetHash := normalizeHash(v.InfoHash)
-	torrents, err := s.Debrid.ListTorrents(ctx, cfg.TorBoxKey)
+	userKey := userCacheKey(prov.Name(), apiKey)
+
+	torrents, err := s.listTorrentsCached(ctx, prov, apiKey, userKey)
 	if err != nil {
 		return "", err
 	}
 
-	var torrentID int
-	found := false
-	for _, t := range torrents {
-		if normalizeHash(t.Hash) == targetHash && targetHash != "" {
-			torrentID = t.ID
-			found = true
-			break
+	if torrentID, found := findMatchingTorrent(torrents, targetHash); found {
+		dlURL, err := s.resolveFromTorrentID(ctx, prov, apiKey, v, torrentID, userIP)
+		if err == nil {
+			return dlURL, nil
 		}
+		if !errors.Is(err, debrid.ErrFileNotFound) {
+			if !errors.Is(err, debrid.ErrNotReady) {
+				s.listCache.Invalidate(userKey)
+			}
+			return "", err
+		}
+		// Existing torrent lacks the requested file (e.g., partial selection);
+		// invalidate cached list and fall through once to CreateTorrent.
+		s.listCache.Invalidate(userKey)
 	}
 
-	if !found {
-		magnet := buildMagnet(v.InfoHash, v.FileName, v.Trackers)
-		created, err := s.Debrid.CreateTorrent(ctx, cfg.TorBoxKey, magnet, debrid.SeedMode(cfg.Seed), !cfg.AllowUncached)
+	magnet := buildMagnet(v.InfoHash, v.FileName, v.Trackers)
+	sfKey := userKey + ":" + targetHash
+	created, err := s.createGroup.Do(ctx, sfKey, func() (*debrid.TorrentInfo, error) {
+		createCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		info, err := prov.CreateTorrent(createCtx, apiKey, magnet, debrid.CreateOptions{
+			Seed:       debrid.SeedMode(cfg.Seed),
+			CachedOnly: !cfg.AllowUncached,
+		})
+		if err == nil {
+			s.listCache.Invalidate(userKey)
+		}
+		return info, err
+	})
+	if err != nil {
+		return "", err
+	}
+	if created == nil {
+		return "", errors.New("addon: debrid create returned empty torrent")
+	}
+
+	return s.resolveFromTorrentID(ctx, prov, apiKey, v, created.ID, userIP)
+}
+
+func findMatchingTorrent(torrents []debrid.TorrentInfo, targetHash string) (string, bool) {
+	if targetHash == "" {
+		return "", false
+	}
+	var fallbackID string
+	for _, t := range torrents {
+		if normalizeHash(t.Hash) != targetHash || t.Status == debrid.StatusError {
+			continue
+		}
+		if t.Status == debrid.StatusReady {
+			return t.ID, true
+		}
+		if fallbackID == "" {
+			fallbackID = t.ID
+		}
+	}
+	if fallbackID != "" {
+		return fallbackID, true
+	}
+	return "", false
+}
+
+func (s *Service) resolveFromTorrentID(ctx context.Context, prov debrid.Provider, apiKey string, v catalog.StreamVariant, torrentID, userIP string) (string, error) {
+	info, err := prov.GetTorrent(ctx, apiKey, torrentID)
+	if err != nil {
+		return "", err
+	}
+	if info == nil {
+		return "", debrid.ErrNotReady
+	}
+
+	if strings.EqualFold(strings.TrimSpace(info.DownloadState), "waiting_files_selection") {
+		if err := prov.SelectFiles(ctx, apiKey, info.ID, nil); err != nil {
+			return "", err
+		}
+		info, err = prov.GetTorrent(ctx, apiKey, info.ID)
 		if err != nil {
 			return "", err
 		}
-		if created == nil {
-			return "", errors.New("addon: debrid create returned empty torrent")
+		if info == nil {
+			return "", debrid.ErrNotReady
 		}
-		torrentID = created.ID
 	}
 
-	info, err := s.Debrid.GetTorrent(ctx, cfg.TorBoxKey, torrentID)
-	if err != nil {
-		return "", err
-	}
-	if info == nil || !isTorrentReady(*info) {
+	if !isTorrentReady(*info) {
 		return "", debrid.ErrNotReady
 	}
 
@@ -274,7 +541,7 @@ func (s *Service) ResolvePlay(ctx context.Context, episodeID, variantName string
 		return "", err
 	}
 
-	dlURL, err := s.Debrid.RequestDownloadLink(ctx, cfg.TorBoxKey, info.ID, file.ID, userIP)
+	dlURL, err := prov.RequestDownloadLink(ctx, apiKey, info.ID, file.ID, userIP)
 	if err != nil {
 		return "", err
 	}
@@ -286,7 +553,21 @@ func (s *Service) ResolvePlay(ctx context.Context, episodeID, variantName string
 	return dlURL, nil
 }
 
-func (s *Service) checkCachedVariants(ctx context.Context, apiKey string, variants []catalog.StreamVariant) (map[string]bool, bool) {
+func (s *Service) listTorrentsCached(ctx context.Context, prov debrid.Provider, apiKey, userKey string) ([]debrid.TorrentInfo, error) {
+	now := time.Now()
+	if cached, ok := s.listCache.Get(userKey, now); ok {
+		return cached, nil
+	}
+	torrents, err := prov.ListTorrents(ctx, apiKey)
+	if err != nil {
+		return nil, err
+	}
+	now = time.Now()
+	s.listCache.Set(userKey, torrents, now.Add(torrentListCacheTTL), now)
+	return torrents, nil
+}
+
+func (s *Service) checkCachedVariants(ctx context.Context, prov debrid.Provider, apiKey string, variants []catalog.StreamVariant) (map[string]bool, bool) {
 	seen := make(map[string]struct{}, len(variants))
 	hashes := make([]string, 0, len(variants))
 	for _, v := range variants {
@@ -309,7 +590,7 @@ func (s *Service) checkCachedVariants(ctx context.Context, apiKey string, varian
 	misses := hashes
 	if s.Cache != nil {
 		var hits map[string]debrid.CachedResult
-		hits, misses = s.Cache.GetMany(hashes)
+		hits, misses = s.Cache.GetMany(prov.Name(), hashes)
 		for h, res := range hits {
 			status[h] = res.Cached
 		}
@@ -319,18 +600,21 @@ func (s *Service) checkCachedVariants(ctx context.Context, apiKey string, varian
 		return status, false
 	}
 
-	fetched, err := s.Debrid.CheckCached(ctx, apiKey, misses)
+	fetched, err := prov.CheckCached(ctx, apiKey, misses)
 	if err != nil {
-		s.logger().Warn("torbox checkcached failed", "error", scrubSecret(err.Error(), apiKey))
+		s.logger().Warn("debrid checkcached failed", "provider", prov.Name(), "error", debrid.ScrubSecret(err.Error(), apiKey))
 		return status, true
 	}
 
+	toCache := make(map[string]debrid.CachedResult, len(misses))
 	for _, h := range misses {
 		res := fetched[h]
+		res.InfoHash = h
 		status[h] = res.Cached
-		if s.Cache != nil {
-			s.Cache.Set(h, res.Cached)
-		}
+		toCache[h] = res
+	}
+	if s.Cache != nil {
+		s.Cache.SetMany(prov.Name(), toCache)
 	}
 	return status, false
 }
@@ -340,6 +624,11 @@ func (s *Service) logger() *slog.Logger {
 		return s.Logger
 	}
 	return slog.Default()
+}
+
+func userCacheKey(provider, apiKey string) string {
+	sum := sha256.Sum256([]byte(apiKey))
+	return provider + ":" + hex.EncodeToString(sum[:])
 }
 
 func orderVariants(in []catalog.StreamVariant) []catalog.StreamVariant {
@@ -516,23 +805,27 @@ func buildMagnet(infoHash, displayName string, trackers []string) string {
 }
 
 func isTorrentReady(info debrid.TorrentInfo) bool {
-	if info.Progress < 1 {
+	switch info.Status {
+	case debrid.StatusReady:
+		return true
+	case debrid.StatusDownloading, debrid.StatusError:
 		return false
+	default:
+		if info.Progress < 1 {
+			return false
+		}
+		return readyStates[strings.ToLower(strings.TrimSpace(info.DownloadState))]
 	}
-	return readyStates[strings.ToLower(strings.TrimSpace(info.DownloadState))]
 }
 
 // validateDownloadURL ensures the upstream redirect targets an HTTP(S) host
 // and does not bounce back to the TorBox /requestdl API endpoint.
-// Query ?token= is permitted on TorBox's own CDN URL (confirmed live:
-// nexus-*.tb-cdn.pw returns 400 without ?token= and 206 with it); request logs,
-// error paths, and config tokens strictly redact secrets.
 func validateDownloadURL(dlURL string) error {
-	if strings.TrimSpace(dlURL) == "" {
-		return errors.New("addon: refused empty download link")
+	if err := debrid.ValidateDownloadURL(dlURL); err != nil {
+		return fmt.Errorf("addon: refused %w", err)
 	}
-	u, err := url.Parse(dlURL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+	u, err := url.Parse(strings.TrimSpace(dlURL))
+	if err != nil {
 		return errors.New("addon: refused invalid download link")
 	}
 	if strings.Contains(strings.ToLower(u.Path), "/requestdl") {
@@ -555,15 +848,12 @@ func isValidPixeldrainID(id string) bool {
 	return true
 }
 
-func scrubSecret(s, secret string) string {
-	if secret != "" {
-		s = strings.ReplaceAll(s, secret, "[REDACTED]")
-		if esc := url.QueryEscape(secret); esc != secret {
-			s = strings.ReplaceAll(s, esc, "[REDACTED]")
-		}
-		if esc := url.PathEscape(secret); esc != secret {
-			s = strings.ReplaceAll(s, esc, "[REDACTED]")
-		}
+func scrubConfigSecrets(s string, cfg security.UserConfig) string {
+	for _, p := range cfg.EffectiveProviders() {
+		s = debrid.ScrubSecret(s, p.APIKey)
+	}
+	if cfg.TorBoxKey != "" {
+		s = debrid.ScrubSecret(s, cfg.TorBoxKey)
 	}
 	return logging.RedactAuth(s)
 }

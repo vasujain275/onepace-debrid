@@ -1408,6 +1408,126 @@ body {
   }
 }
 
+/* Multi-Provider Stack */
+.provider-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.provider-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.95rem;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+}
+
+.provider-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.provider-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.priority-badge {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--ink-dark);
+  background: var(--gold);
+  padding: 0.14rem 0.45rem;
+  border-radius: var(--radius-sm);
+}
+
+.provider-code-pill {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--text-parchment);
+  background: rgba(201, 166, 107, 0.16);
+  border: 1px solid var(--brass-border);
+  padding: 0.12rem 0.42rem;
+  border-radius: var(--radius-sm);
+}
+
+.provider-name {
+  font-family: var(--font-serif);
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--text-parchment);
+}
+
+.provider-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.order-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.icon-action-btn {
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  color: var(--text-parchment);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.icon-action-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.icon-action-btn:hover:not(:disabled) {
+  border-color: var(--gold);
+  color: var(--gold-hover);
+  background: rgba(234, 179, 8, 0.1);
+}
+
+.icon-action-btn.is-danger:hover:not(:disabled) {
+  border-color: var(--crimson-border);
+  color: var(--crimson-text);
+  background: var(--crimson-bg);
+}
+
+.icon-action-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.add-provider-row {
+  display: flex;
+  align-items: stretch;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.select-input {
+  flex: 1 1 200px;
+  font-family: var(--font-sans);
+}
+
 /* Respect reduced-motion preference */
 @media (prefers-reduced-motion: reduce) {
   html {

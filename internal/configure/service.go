@@ -3,30 +3,45 @@ package configure
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/vasujain275/onepace-debrid/internal/configure/templates"
 	"github.com/vasujain275/onepace-debrid/internal/debrid"
-	"github.com/vasujain275/onepace-debrid/internal/logging"
 	"github.com/vasujain275/onepace-debrid/internal/security"
 )
 
-// Service implements TorBox key verification and stateless install-link generation.
+// Service implements debrid key verification and stateless install-link generation.
 type Service struct {
-	Debrid  debrid.Provider
+	Debrid  *debrid.Registry
 	Codec   *security.ConfigCodec
 	Version string
 }
 
-// Verify checks a user-supplied TorBox API key against the configured debrid provider.
-func (s *Service) Verify(ctx context.Context, apiKey string) templates.VerifyBadgeData {
+// Verify checks a user-supplied API key against the requested debrid provider in the registry.
+func (s *Service) Verify(ctx context.Context, providerID, apiKey string) templates.VerifyBadgeData {
+	pid := strings.ToLower(strings.TrimSpace(providerID))
+	if pid == "" {
+		pid = debrid.ProviderTorBox
+	}
+	meta, metaOK := debrid.ProviderMetaFor(pid)
+	displayName := pid
+	if metaOK {
+		displayName = meta.DisplayName
+	}
+
 	key := strings.TrimSpace(apiKey)
 	if key == "" {
+		if !metaOK {
+			return templates.VerifyBadgeData{
+				OK:      false,
+				Message: "Unsupported debrid provider.",
+			}
+		}
 		return templates.VerifyBadgeData{
 			OK:      false,
-			Message: "Enter a TorBox API key first.",
+			Message: fmt.Sprintf("Enter a %s API key first.", displayName),
 		}
 	}
 	if s.Debrid == nil {
@@ -36,11 +51,19 @@ func (s *Service) Verify(ctx context.Context, apiKey string) templates.VerifyBad
 		}
 	}
 
-	err := s.Debrid.VerifyKey(ctx, key)
+	prov, ok := s.Debrid.Get(pid)
+	if !ok {
+		return templates.VerifyBadgeData{
+			OK:      false,
+			Message: "Unsupported debrid provider.",
+		}
+	}
+
+	err := prov.VerifyKey(ctx, key)
 	if err == nil {
 		return templates.VerifyBadgeData{
 			OK:      true,
-			Message: "TorBox API key verified!",
+			Message: fmt.Sprintf("%s API key verified!", displayName),
 		}
 	}
 
@@ -48,17 +71,22 @@ func (s *Service) Verify(ctx context.Context, apiKey string) templates.VerifyBad
 	case errors.Is(err, debrid.ErrUnauthorized):
 		return templates.VerifyBadgeData{
 			OK:      false,
-			Message: "Invalid TorBox API key. Please check your key and try again.",
+			Message: fmt.Sprintf("Invalid %s API key. Please check your key and try again.", displayName),
 		}
 	case errors.Is(err, debrid.ErrRateLimited):
 		return templates.VerifyBadgeData{
 			OK:      false,
-			Message: "TorBox rate limit reached. Please wait a moment and try again.",
+			Message: fmt.Sprintf("%s rate limit reached. Please wait a moment and try again.", displayName),
+		}
+	case errors.Is(err, debrid.ErrQuotaExceeded):
+		return templates.VerifyBadgeData{
+			OK:      false,
+			Message: fmt.Sprintf("%s account quota exceeded.", displayName),
 		}
 	default:
 		return templates.VerifyBadgeData{
 			OK:      false,
-			Message: "Could not verify key: " + scrubSecret(err.Error(), key),
+			Message: "Could not verify key: " + debrid.ScrubSecret(err.Error(), key),
 		}
 	}
 }
@@ -74,13 +102,53 @@ func (s *Service) Generate(req GenerateRequest, baseURL string) (templates.Insta
 		return templates.InstallCardData{}, http.StatusUnauthorized, errors.New("Invalid or missing addon password.")
 	}
 
-	torBoxKey := strings.TrimSpace(req.TorBoxKey)
-	if torBoxKey == "" && req.KeepExistingKey && strings.TrimSpace(req.ExistingToken) != "" {
-		existing, err := s.Codec.Decode(strings.TrimSpace(req.ExistingToken))
+	inputs := req.Providers
+	if len(inputs) == 0 && (strings.TrimSpace(req.TorBoxKey) != "" || req.KeepExistingKey) {
+		inputs = []ProviderInput{{
+			Provider:     debrid.ProviderTorBox,
+			APIKey:       req.TorBoxKey,
+			KeepExisting: req.KeepExistingKey,
+		}}
+	}
+
+	var (
+		existingCfg *security.UserConfig
+		resolved    []security.ProviderConfig
+	)
+
+	needExisting := false
+	for _, in := range inputs {
+		if strings.TrimSpace(in.APIKey) == "" && in.KeepExisting {
+			needExisting = true
+			break
+		}
+	}
+	if needExisting && strings.TrimSpace(req.ExistingToken) != "" {
+		decoded, err := s.Codec.Decode(strings.TrimSpace(req.ExistingToken))
 		if err != nil {
 			return templates.InstallCardData{}, http.StatusForbidden, errors.New("Existing configuration link is invalid or unauthorized.")
 		}
-		torBoxKey = existing.TorBoxKey
+		existingCfg = &decoded
+	}
+
+	for _, in := range inputs {
+		pid := strings.ToLower(strings.TrimSpace(in.Provider))
+		if pid == "" {
+			continue
+		}
+		key := strings.TrimSpace(in.APIKey)
+		if key == "" && in.KeepExisting && existingCfg != nil {
+			if saved, ok := existingCfg.ProviderKey(pid); ok {
+				key = saved
+			}
+		}
+		if key == "" {
+			continue
+		}
+		resolved = append(resolved, security.ProviderConfig{
+			Provider: pid,
+			APIKey:   key,
+		})
 	}
 
 	seed := req.Seed
@@ -89,20 +157,21 @@ func (s *Service) Generate(req GenerateRequest, baseURL string) (templates.Insta
 	}
 
 	cfg := security.UserConfig{
-		Version:       1,
-		TorBoxKey:     torBoxKey,
-		AllowUncached: req.AllowUncached,
-		P2PFallback:   req.P2PFallback,
-		Seed:          seed,
+		Version:        2,
+		Providers:      resolved,
+		AllowUncached:  req.AllowUncached,
+		P2PFallback:    req.P2PFallback,
+		Seed:           seed,
+		PixeldrainMode: strings.TrimSpace(req.PixeldrainMode),
 	}
 	if err := cfg.Validate(); err != nil {
-		return templates.InstallCardData{}, http.StatusBadRequest, errors.New("Invalid configuration options. Please check your TorBox key and settings.")
+		return templates.InstallCardData{}, http.StatusBadRequest, errors.New("Invalid configuration options. Please check your provider keys and settings.")
 	}
 
 	token, err := s.Codec.Encode(cfg)
 	if err != nil {
 		if errors.Is(err, security.ErrInvalidConfig) {
-			return templates.InstallCardData{}, http.StatusBadRequest, errors.New("Invalid configuration options. Please check your TorBox key and settings.")
+			return templates.InstallCardData{}, http.StatusBadRequest, errors.New("Invalid configuration options. Please check your provider keys and settings.")
 		}
 		return templates.InstallCardData{}, http.StatusInternalServerError, errors.New("Failed to generate configuration link.")
 	}
@@ -121,13 +190,27 @@ func (s *Service) Generate(req GenerateRequest, baseURL string) (templates.Insta
 }
 
 func modeLabel(cfg security.UserConfig) string {
-	if cfg.TorBoxKey == "" {
+	providers := cfg.EffectiveProviders()
+	if len(providers) == 0 {
 		return "Keyless P2P"
 	}
-	if cfg.P2PFallback {
-		return "TorBox + P2P Fallback"
+
+	names := make([]string, 0, len(providers))
+	for _, p := range providers {
+		if meta, ok := debrid.ProviderMetaFor(p.Provider); ok {
+			names = append(names, meta.DisplayName)
+		} else {
+			names = append(names, p.Provider)
+		}
 	}
-	return "TorBox Only"
+	label := strings.Join(names, " → ")
+	if cfg.P2PFallback {
+		return label + " + P2P"
+	}
+	if len(providers) == 1 {
+		return label + " Only"
+	}
+	return label
 }
 
 func toStremioURL(manifestURL string) string {
@@ -140,17 +223,4 @@ func toStremioURL(manifestURL string) string {
 	default:
 		return manifestURL
 	}
-}
-
-func scrubSecret(s, secret string) string {
-	if secret != "" {
-		s = strings.ReplaceAll(s, secret, "[REDACTED]")
-		if esc := url.QueryEscape(secret); esc != secret {
-			s = strings.ReplaceAll(s, esc, "[REDACTED]")
-		}
-		if esc := url.PathEscape(secret); esc != secret {
-			s = strings.ReplaceAll(s, esc, "[REDACTED]")
-		}
-	}
-	return logging.RedactAuth(s)
 }

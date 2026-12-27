@@ -12,19 +12,18 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/vasujain275/onepace-debrid/internal/debrid"
-	"github.com/vasujain275/onepace-debrid/internal/logging"
 )
 
 const (
 	// DefaultBaseURL is the TorBox REST v1 API root.
 	DefaultBaseURL = "https://api.torbox.app/v1/api"
 
-	defaultTimeout       = 15 * time.Second
-	maxResponseBytes     = 16 << 20 // 16 MiB
+	defaultTimeout       = debrid.DefaultHTTPTimeout
+	maxResponseBytes     = debrid.MaxResponseBytes
 	checkCachedBatchSize = 100
+	defaultMaxRetries    = 2
 )
 
 var _ debrid.Provider = (*Client)(nil)
@@ -42,15 +41,17 @@ func NewClient(baseURL string) *Client {
 		base = DefaultBaseURL
 	}
 	return &Client{
-		BaseURL: base,
-		HTTPClient: &http.Client{
-			Timeout: defaultTimeout,
-		},
+		BaseURL:    base,
+		HTTPClient: debrid.NewHTTPClient(defaultTimeout, false),
 	}
 }
 
 func (c *Client) Name() string {
-	return "torbox"
+	return debrid.ProviderTorBox
+}
+
+func (c *Client) Code() string {
+	return "TB"
 }
 
 type envelope struct {
@@ -60,8 +61,33 @@ type envelope struct {
 	Data    json.RawMessage `json:"data"`
 }
 
+// flexID unmarshals either a JSON number or a JSON string into a string ID.
+type flexID string
+
+func (f *flexID) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = ""
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*f = flexID(strings.TrimSpace(s))
+		return nil
+	}
+	var num json.Number
+	if err := json.Unmarshal(trimmed, &num); err != nil {
+		return err
+	}
+	*f = flexID(num.String())
+	return nil
+}
+
 type rawTorrentFile struct {
-	ID        int    `json:"id"`
+	ID        flexID `json:"id"`
 	Name      string `json:"name"`
 	ShortName string `json:"short_name"`
 	Size      int64  `json:"size"`
@@ -69,8 +95,8 @@ type rawTorrentFile struct {
 }
 
 type rawTorrent struct {
-	ID            int              `json:"id"`
-	TorrentID     int              `json:"torrent_id"`
+	ID            flexID           `json:"id"`
+	TorrentID     flexID           `json:"torrent_id"`
 	Hash          string           `json:"hash"`
 	Name          string           `json:"name"`
 	Size          int64            `json:"size"`
@@ -81,9 +107,12 @@ type rawTorrent struct {
 }
 
 func (r rawTorrent) toInfo() debrid.TorrentInfo {
-	id := r.ID
-	if id == 0 && r.TorrentID != 0 {
-		id = r.TorrentID
+	id := string(r.ID)
+	if (id == "" || id == "0") && string(r.TorrentID) != "" && string(r.TorrentID) != "0" {
+		id = string(r.TorrentID)
+	}
+	if id == "0" {
+		id = ""
 	}
 	files := make([]debrid.TorrentFile, 0, len(r.Files))
 	for _, f := range r.Files {
@@ -92,7 +121,7 @@ func (r rawTorrent) toInfo() debrid.TorrentInfo {
 			name = f.ShortName
 		}
 		files = append(files, debrid.TorrentFile{
-			ID:       f.ID,
+			ID:       string(f.ID),
 			Name:     name,
 			Size:     f.Size,
 			MimeType: f.MimeType,
@@ -105,8 +134,32 @@ func (r rawTorrent) toInfo() debrid.TorrentInfo {
 		Size:          r.Size,
 		Progress:      r.Progress,
 		DownloadState: r.DownloadState,
+		Status:        normalizeStatus(r.DownloadState, r.Progress, r.Cached),
 		Cached:        r.Cached,
 		Files:         files,
+	}
+}
+
+func normalizeStatus(state string, progress float64, cached bool) debrid.TorrentStatus {
+	s := strings.ToLower(strings.TrimSpace(state))
+	switch s {
+	case "error", "failed", "dead":
+		return debrid.StatusError
+	case "completed", "cached", "seeding", "uploading", "paused":
+		if progress >= 1 || s == "cached" || cached {
+			return debrid.StatusReady
+		}
+		return debrid.StatusDownloading
+	case "":
+		if progress >= 1 || cached {
+			return debrid.StatusReady
+		}
+		return debrid.StatusUnknown
+	default:
+		if progress >= 1 {
+			return debrid.StatusReady
+		}
+		return debrid.StatusDownloading
 	}
 }
 
@@ -115,12 +168,14 @@ func (c *Client) VerifyKey(ctx context.Context, apiKey string) error {
 	if err != nil {
 		return err
 	}
-	req, err := c.newRequest(ctx, "verifykey", http.MethodGet, "/user/me", nil, nil, key)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	_, err = c.doEnvelope(req, "verifykey", key, false, false)
+	_, err = c.doEnvelope(ctx, "verifykey", key, false, false, func() (*http.Request, error) {
+		req, err := c.newRequest(ctx, "verifykey", http.MethodGet, "/user/me", nil, nil, key)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		return req, nil
+	})
 	return err
 }
 
@@ -156,13 +211,14 @@ func (c *Client) CheckCached(ctx context.Context, apiKey string, hashes []string
 		q.Set("format", "object")
 		q.Set("list_files", "true")
 
-		req, err := c.newRequest(ctx, "checkcached", http.MethodGet, "/torrents/checkcached", q, nil, key)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+key)
-
-		data, err := c.doEnvelope(req, "checkcached", key, false, false)
+		data, err := c.doEnvelope(ctx, "checkcached", key, false, false, func() (*http.Request, error) {
+			req, err := c.newRequest(ctx, "checkcached", http.MethodGet, "/torrents/checkcached", q, nil, key)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Authorization", "Bearer "+key)
+			return req, nil
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -174,7 +230,7 @@ func (c *Client) CheckCached(ctx context.Context, apiKey string, hashes []string
 
 		var obj map[string]json.RawMessage
 		if err := json.Unmarshal(trimmed, &obj); err != nil {
-			return nil, fmt.Errorf("torbox: checkcached: invalid data payload: %s", scrub(err.Error(), key))
+			return nil, fmt.Errorf("torbox: checkcached: invalid data payload: %s", debrid.ScrubSecret(err.Error(), key))
 		}
 		for k, v := range obj {
 			norm := strings.ToLower(strings.TrimSpace(k))
@@ -195,13 +251,15 @@ func (c *Client) ListTorrents(ctx context.Context, apiKey string) ([]debrid.Torr
 	if err != nil {
 		return nil, err
 	}
-	req, err := c.newRequest(ctx, "listtorrents", http.MethodGet, "/torrents/mylist", nil, nil, key)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+key)
 
-	data, err := c.doEnvelope(req, "listtorrents", key, false, false)
+	data, err := c.doEnvelope(ctx, "listtorrents", key, false, false, func() (*http.Request, error) {
+		req, err := c.newRequest(ctx, "listtorrents", http.MethodGet, "/torrents/mylist", nil, nil, key)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +271,7 @@ func (c *Client) ListTorrents(ctx context.Context, apiKey string) ([]debrid.Torr
 
 	var raws []rawTorrent
 	if err := json.Unmarshal(trimmed, &raws); err != nil {
-		return nil, fmt.Errorf("torbox: listtorrents: invalid data payload: %s", scrub(err.Error(), key))
+		return nil, fmt.Errorf("torbox: listtorrents: invalid data payload: %s", debrid.ScrubSecret(err.Error(), key))
 	}
 	out := make([]debrid.TorrentInfo, 0, len(raws))
 	for _, r := range raws {
@@ -222,58 +280,65 @@ func (c *Client) ListTorrents(ctx context.Context, apiKey string) ([]debrid.Torr
 	return out, nil
 }
 
-func (c *Client) GetTorrent(ctx context.Context, apiKey string, torrentID int) (*debrid.TorrentInfo, error) {
+func (c *Client) GetTorrent(ctx context.Context, apiKey string, torrentID string) (*debrid.TorrentInfo, error) {
 	key, err := requireKey(apiKey)
 	if err != nil {
 		return nil, err
 	}
-	q := url.Values{}
-	q.Set("id", strconv.Itoa(torrentID))
-
-	req, err := c.newRequest(ctx, "gettorrent", http.MethodGet, "/torrents/mylist", q, nil, key)
-	if err != nil {
-		return nil, err
+	tid := strings.TrimSpace(torrentID)
+	if tid == "" {
+		return nil, fmt.Errorf("torbox: gettorrent: empty torrent id")
 	}
-	req.Header.Set("Authorization", "Bearer "+key)
 
-	data, err := c.doEnvelope(req, "gettorrent", key, false, false)
+	q := url.Values{}
+	q.Set("id", tid)
+
+	data, err := c.doEnvelope(ctx, "gettorrent", key, false, false, func() (*http.Request, error) {
+		req, err := c.newRequest(ctx, "gettorrent", http.MethodGet, "/torrents/mylist", q, nil, key)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
 	}
 
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, fmt.Errorf("torbox: gettorrent: torrent %d not found", torrentID)
+		return nil, fmt.Errorf("torbox: gettorrent: torrent %s not found", tid)
 	}
 
 	var raw rawTorrent
 	if trimmed[0] == '[' {
 		var raws []rawTorrent
 		if err := json.Unmarshal(trimmed, &raws); err != nil {
-			return nil, fmt.Errorf("torbox: gettorrent: invalid data payload: %s", scrub(err.Error(), key))
+			return nil, fmt.Errorf("torbox: gettorrent: invalid data payload: %s", debrid.ScrubSecret(err.Error(), key))
 		}
 		if len(raws) == 0 {
-			return nil, fmt.Errorf("torbox: gettorrent: torrent %d not found", torrentID)
+			return nil, fmt.Errorf("torbox: gettorrent: torrent %s not found", tid)
 		}
 		raw = raws[0]
 	} else {
 		if err := json.Unmarshal(trimmed, &raw); err != nil {
-			return nil, fmt.Errorf("torbox: gettorrent: invalid data payload: %s", scrub(err.Error(), key))
+			return nil, fmt.Errorf("torbox: gettorrent: invalid data payload: %s", debrid.ScrubSecret(err.Error(), key))
 		}
 	}
 
-	if raw.ID == 0 && raw.TorrentID == 0 && strings.TrimSpace(raw.Hash) == "" && strings.TrimSpace(raw.Name) == "" {
-		return nil, fmt.Errorf("torbox: gettorrent: torrent %d not found", torrentID)
-	}
 	info := raw.toInfo()
+	if info.ID == "" && info.Hash == "" && strings.TrimSpace(info.Name) == "" {
+		return nil, fmt.Errorf("torbox: gettorrent: torrent %s not found", tid)
+	}
 	return &info, nil
 }
 
-func (c *Client) CreateTorrent(ctx context.Context, apiKey string, magnet string, seed debrid.SeedMode, cachedOnly bool) (*debrid.TorrentInfo, error) {
+func (c *Client) CreateTorrent(ctx context.Context, apiKey string, magnet string, opts debrid.CreateOptions) (*debrid.TorrentInfo, error) {
 	key, err := requireKey(apiKey)
 	if err != nil {
 		return nil, err
 	}
+	seed := opts.Seed
 	if seed != debrid.SeedAuto && seed != debrid.SeedYes && seed != debrid.SeedNo {
 		seed = debrid.SeedAuto
 	}
@@ -281,26 +346,30 @@ func (c *Client) CreateTorrent(ctx context.Context, apiKey string, magnet string
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	if err := mw.WriteField("magnet", magnet); err != nil {
-		return nil, fmt.Errorf("torbox: createtorrent: encode magnet: %s", scrub(err.Error(), key))
+		return nil, fmt.Errorf("torbox: createtorrent: encode magnet: %s", debrid.ScrubSecret(err.Error(), key))
 	}
 	if err := mw.WriteField("seed", strconv.Itoa(int(seed))); err != nil {
-		return nil, fmt.Errorf("torbox: createtorrent: encode seed: %s", scrub(err.Error(), key))
+		return nil, fmt.Errorf("torbox: createtorrent: encode seed: %s", debrid.ScrubSecret(err.Error(), key))
 	}
-	if err := mw.WriteField("add_only_if_cached", strconv.FormatBool(cachedOnly)); err != nil {
-		return nil, fmt.Errorf("torbox: createtorrent: encode add_only_if_cached: %s", scrub(err.Error(), key))
+	if err := mw.WriteField("add_only_if_cached", strconv.FormatBool(opts.CachedOnly)); err != nil {
+		return nil, fmt.Errorf("torbox: createtorrent: encode add_only_if_cached: %s", debrid.ScrubSecret(err.Error(), key))
 	}
 	if err := mw.Close(); err != nil {
-		return nil, fmt.Errorf("torbox: createtorrent: finalize multipart: %s", scrub(err.Error(), key))
+		return nil, fmt.Errorf("torbox: createtorrent: finalize multipart: %s", debrid.ScrubSecret(err.Error(), key))
 	}
 
-	req, err := c.newRequest(ctx, "createtorrent", http.MethodPost, "/torrents/createtorrent", nil, &body, key)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
+	contentType := mw.FormDataContentType()
+	payloadBytes := body.Bytes()
 
-	data, err := c.doEnvelope(req, "createtorrent", key, true, false)
+	data, err := c.doEnvelope(ctx, "createtorrent", key, true, false, func() (*http.Request, error) {
+		req, err := c.newRequest(ctx, "createtorrent", http.MethodPost, "/torrents/createtorrent", nil, bytes.NewReader(payloadBytes), key)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", contentType)
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -312,33 +381,42 @@ func (c *Client) CreateTorrent(ctx context.Context, apiKey string, magnet string
 
 	var raw rawTorrent
 	if err := json.Unmarshal(trimmed, &raw); err != nil {
-		return nil, fmt.Errorf("torbox: createtorrent: invalid data payload: %s", scrub(err.Error(), key))
+		return nil, fmt.Errorf("torbox: createtorrent: invalid data payload: %s", debrid.ScrubSecret(err.Error(), key))
 	}
 	info := raw.toInfo()
 	return &info, nil
 }
 
-func (c *Client) RequestDownloadLink(ctx context.Context, apiKey string, torrentID int, fileID int, userIP string) (string, error) {
+// SelectFiles is a no-op on TorBox because TorBox exposes all torrent files directly.
+func (c *Client) SelectFiles(_ context.Context, apiKey string, _ string, _ []string) error {
+	_, err := requireKey(apiKey)
+	return err
+}
+
+func (c *Client) RequestDownloadLink(ctx context.Context, apiKey string, torrentID string, fileID string, userIP string) (string, error) {
 	key, err := requireKey(apiKey)
 	if err != nil {
 		return "", err
 	}
+	tid := strings.TrimSpace(torrentID)
+	fid := strings.TrimSpace(fileID)
+	if tid == "" || fid == "" {
+		return "", fmt.Errorf("torbox: requestdl: missing torrent or file id")
+	}
+
 	q := url.Values{}
 	q.Set("token", key)
-	q.Set("torrent_id", strconv.Itoa(torrentID))
-	q.Set("file_id", strconv.Itoa(fileID))
+	q.Set("torrent_id", tid)
+	q.Set("file_id", fid)
 	q.Set("redirect", "false")
 	if ip := strings.TrimSpace(userIP); ip != "" {
 		q.Set("user_ip", ip)
 	}
 
-	req, err := c.newRequest(ctx, "requestdl", http.MethodGet, "/torrents/requestdl", q, nil, key)
-	if err != nil {
-		return "", err
-	}
-
 	// Do not follow redirects on requestdl so token= is never forwarded.
-	data, err := c.doEnvelope(req, "requestdl", key, false, true)
+	data, err := c.doEnvelope(ctx, "requestdl", key, false, true, func() (*http.Request, error) {
+		return c.newRequest(ctx, "requestdl", http.MethodGet, "/torrents/requestdl", q, nil, key)
+	})
 	if err != nil {
 		return "", err
 	}
@@ -350,12 +428,11 @@ func (c *Client) RequestDownloadLink(ctx context.Context, apiKey string, torrent
 
 	var cdnURL string
 	if err := json.Unmarshal(trimmed, &cdnURL); err != nil {
-		return "", fmt.Errorf("torbox: requestdl: invalid download link payload: %s", scrub(err.Error(), key))
+		return "", fmt.Errorf("torbox: requestdl: invalid download link payload: %s", debrid.ScrubSecret(err.Error(), key))
 	}
 	cdnURL = strings.TrimSpace(cdnURL)
-	u, err := url.Parse(cdnURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", fmt.Errorf("torbox: requestdl: invalid download link URL")
+	if err := debrid.ValidateDownloadURL(cdnURL); err != nil {
+		return "", fmt.Errorf("torbox: requestdl: %w", err)
 	}
 	return cdnURL, nil
 }
@@ -368,22 +445,6 @@ func (c *Client) baseURL() string {
 	return base
 }
 
-func (c *Client) httpClient(noRedirect bool) *http.Client {
-	base := c.HTTPClient
-	if base == nil {
-		base = &http.Client{Timeout: defaultTimeout}
-	}
-	if !noRedirect {
-		return base
-	}
-	// Shallow copy avoids mutating the caller-owned HTTPClient.
-	cp := *base
-	cp.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	return &cp
-}
-
 func (c *Client) newRequest(ctx context.Context, op, method, path string, query url.Values, body io.Reader, apiKey string) (*http.Request, error) {
 	endpoint := c.baseURL() + path
 	if len(query) > 0 {
@@ -391,24 +452,25 @@ func (c *Client) newRequest(ctx context.Context, op, method, path string, query 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
-		return nil, fmt.Errorf("torbox: %s: build request: %s", op, scrub(err.Error(), apiKey))
+		return nil, fmt.Errorf("torbox: %s: build request: %s", op, debrid.ScrubSecret(err.Error(), apiKey))
 	}
 	return req, nil
 }
 
-func (c *Client) doEnvelope(req *http.Request, op, apiKey string, mapNotCached, noRedirect bool) (json.RawMessage, error) {
-	resp, err := c.httpClient(noRedirect).Do(req)
+func (c *Client) doEnvelope(ctx context.Context, op, apiKey string, mapNotCached, noRedirect bool, reqBuilder func() (*http.Request, error)) (json.RawMessage, error) {
+	client := debrid.ClientWithRedirectPolicy(c.HTTPClient, noRedirect)
+	resp, err := debrid.DoWithRetry(ctx, client, reqBuilder, defaultMaxRetries)
 	if err != nil {
 		return nil, wrapNetErr(op, err, apiKey)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	body, err := debrid.ReadBodyLimited(resp.Body, maxResponseBytes)
 	if err != nil {
+		if strings.Contains(err.Error(), "exceeded") {
+			return nil, fmt.Errorf("torbox: %s: %s", op, err.Error())
+		}
 		return nil, wrapNetErr(op, err, apiKey)
-	}
-	if len(body) > maxResponseBytes {
-		return nil, fmt.Errorf("torbox: %s: response exceeded %d bytes", op, maxResponseBytes)
 	}
 
 	switch resp.StatusCode {
@@ -416,6 +478,8 @@ func (c *Client) doEnvelope(req *http.Request, op, apiKey string, mapNotCached, 
 		return nil, fmt.Errorf("torbox: %s: %w", op, debrid.ErrUnauthorized)
 	case http.StatusTooManyRequests:
 		return nil, fmt.Errorf("torbox: %s: %w", op, debrid.ErrRateLimited)
+	case 509:
+		return nil, fmt.Errorf("torbox: %s: %w", op, debrid.ErrQuotaExceeded)
 	}
 
 	var env envelope
@@ -428,14 +492,14 @@ func (c *Client) doEnvelope(req *http.Request, op, apiKey string, mapNotCached, 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if decodeErr == nil {
 			if msg := formatEnvError(env); msg != "" {
-				return nil, fmt.Errorf("torbox: %s: HTTP %d: %s", op, resp.StatusCode, scrub(msg, apiKey))
+				return nil, fmt.Errorf("torbox: %s: HTTP %d: %s", op, resp.StatusCode, debrid.ScrubSecret(msg, apiKey))
 			}
 		}
 		return nil, fmt.Errorf("torbox: %s: HTTP %d", op, resp.StatusCode)
 	}
 
 	if decodeErr != nil {
-		return nil, fmt.Errorf("torbox: %s: decode response: %s", op, scrub(decodeErr.Error(), apiKey))
+		return nil, fmt.Errorf("torbox: %s: decode response: %s", op, debrid.ScrubSecret(decodeErr.Error(), apiKey))
 	}
 
 	if !env.Success {
@@ -443,7 +507,7 @@ func (c *Client) doEnvelope(req *http.Request, op, apiKey string, mapNotCached, 
 		if msg == "" {
 			msg = "request failed"
 		}
-		return nil, fmt.Errorf("torbox: %s: %s", op, scrub(msg, apiKey))
+		return nil, fmt.Errorf("torbox: %s: %s", op, debrid.ScrubSecret(msg, apiKey))
 	}
 
 	return env.Data, nil
@@ -477,18 +541,5 @@ func wrapNetErr(op string, err error, apiKey string) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("torbox: %s: %w", op, context.DeadlineExceeded)
 	}
-	return fmt.Errorf("torbox: %s: %s", op, scrub(err.Error(), apiKey))
-}
-
-func scrub(s, apiKey string) string {
-	if apiKey != "" {
-		s = strings.ReplaceAll(s, apiKey, "[REDACTED]")
-		if esc := url.QueryEscape(apiKey); esc != apiKey {
-			s = strings.ReplaceAll(s, esc, "[REDACTED]")
-		}
-		if esc := url.PathEscape(apiKey); esc != apiKey {
-			s = strings.ReplaceAll(s, esc, "[REDACTED]")
-		}
-	}
-	return logging.RedactAuth(s)
+	return fmt.Errorf("torbox: %s: %s", op, debrid.ScrubSecret(err.Error(), apiKey))
 }

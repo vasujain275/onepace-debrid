@@ -5,8 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/vasujain275/onepace-debrid/internal/debrid"
 )
 
 func mustRandomSecret(t *testing.T) []byte {
@@ -109,7 +112,7 @@ func TestNewConfigCodec_SecretValidationAndDefensiveCopy(t *testing.T) {
 			t.Fatalf("NewConfigCodec: %v", err)
 		}
 		cfg := DefaultUserConfig()
-		cfg.TorBoxKey = "tb_secret_copy_test"
+		cfg.Providers = []ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: "tb_secret_copy_test"}}
 		token, err := codec.Encode(cfg)
 		if err != nil {
 			t.Fatalf("Encode: %v", err)
@@ -124,7 +127,7 @@ func TestNewConfigCodec_SecretValidationAndDefensiveCopy(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Decode after caller mutation: %v", err)
 		}
-		if got != cfg {
+		if !reflect.DeepEqual(got, cfg) {
 			t.Fatalf("got %+v, want %+v", got, cfg)
 		}
 		fresh, err := NewConfigCodec(original, "")
@@ -139,7 +142,8 @@ func TestNewConfigCodec_SecretValidationAndDefensiveCopy(t *testing.T) {
 
 func TestConfigCodec_RoundTripAndWireFormat(t *testing.T) {
 	secret := mustRandomSecret(t)
-	rawKey := "tb_super_secret_torbox_key_123456"
+	rawTBKey := "tb_super_secret_torbox_key_123456"
+	rawRDKey := "rd_super_secret_realdebrid_key_654321"
 	password := "grand-line-password"
 
 	tests := []struct {
@@ -153,7 +157,7 @@ func TestConfigCodec_RoundTripAndWireFormat(t *testing.T) {
 	}{
 		{
 			name:       "plain unsigned",
-			wantPrefix: "v1p",
+			wantPrefix: "v2p",
 			wantParts:  2,
 			wantEnc:    false,
 			wantPwReq:  false,
@@ -161,7 +165,7 @@ func TestConfigCodec_RoundTripAndWireFormat(t *testing.T) {
 		{
 			name:       "encrypted unsigned",
 			secret:     secret,
-			wantPrefix: "v1e",
+			wantPrefix: "v2e",
 			wantParts:  2,
 			wantEnc:    true,
 			wantPwReq:  false,
@@ -169,7 +173,7 @@ func TestConfigCodec_RoundTripAndWireFormat(t *testing.T) {
 		{
 			name:       "plain signed",
 			password:   password,
-			wantPrefix: "v1p",
+			wantPrefix: "v2p",
 			wantParts:  3,
 			wantEnc:    false,
 			wantPwReq:  true,
@@ -178,7 +182,7 @@ func TestConfigCodec_RoundTripAndWireFormat(t *testing.T) {
 			name:       "encrypted signed",
 			secret:     secret,
 			password:   password,
-			wantPrefix: "v1e",
+			wantPrefix: "v2e",
 			wantParts:  3,
 			wantEnc:    true,
 			wantPwReq:  true,
@@ -199,11 +203,15 @@ func TestConfigCodec_RoundTripAndWireFormat(t *testing.T) {
 			}
 
 			cfg := UserConfig{
-				Version:       1,
-				TorBoxKey:     rawKey,
-				AllowUncached: false,
-				P2PFallback:   false,
-				Seed:          SeedNo,
+				Version: 2,
+				Providers: []ProviderConfig{
+					{Provider: debrid.ProviderRealDebrid, APIKey: rawRDKey},
+					{Provider: debrid.ProviderTorBox, APIKey: rawTBKey},
+				},
+				AllowUncached:  false,
+				P2PFallback:    false,
+				Seed:           SeedNo,
+				PixeldrainMode: PixeldrainFallback,
 			}
 
 			tok1, err := codec.Encode(cfg)
@@ -226,13 +234,15 @@ func TestConfigCodec_RoundTripAndWireFormat(t *testing.T) {
 				if tok1 == tok2 {
 					t.Fatalf("expected non-deterministic nonce across encrypted encodes")
 				}
-				for _, forbidden := range []string{
-					rawKey,
-					base64.RawURLEncoding.EncodeToString([]byte(rawKey)),
-					base64.StdEncoding.EncodeToString([]byte(rawKey)),
-				} {
-					if strings.Contains(tok1, forbidden) {
-						t.Fatalf("encrypted token leaked key material")
+				for _, secretVal := range []string{rawTBKey, rawRDKey} {
+					for _, forbidden := range []string{
+						secretVal,
+						base64.RawURLEncoding.EncodeToString([]byte(secretVal)),
+						base64.StdEncoding.EncodeToString([]byte(secretVal)),
+					} {
+						if strings.Contains(tok1, forbidden) {
+							t.Fatalf("encrypted token leaked key material")
+						}
 					}
 				}
 			}
@@ -245,11 +255,78 @@ func TestConfigCodec_RoundTripAndWireFormat(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Decode: %v", err)
 			}
-			if got != cfg {
+			if !reflect.DeepEqual(got, cfg) {
 				t.Fatalf("got %+v, want %+v", got, cfg)
+			}
+			if len(got.EffectiveProviders()) != 2 || got.EffectiveProviders()[0].Provider != debrid.ProviderRealDebrid || got.EffectiveProviders()[1].Provider != debrid.ProviderTorBox {
+				t.Fatalf("provider order not preserved: %+v", got.EffectiveProviders())
 			}
 		})
 	}
+}
+
+func TestV1TokenBackwardsCompatibilityAndMigration(t *testing.T) {
+	secret := mustRandomSecret(t)
+	password := "grand-line-pw"
+	rawKey := "tb_legacy_v1_key_1234"
+
+	v1JSON := `{"v":1,"tb":"` + rawKey + `","u":false,"p2p":true,"s":2}`
+
+	t.Run("v1p plain unsigned migration", func(t *testing.T) {
+		codec, _ := NewConfigCodec(nil, "")
+		v1Tok := "v1p." + base64.RawURLEncoding.EncodeToString([]byte(v1JSON))
+		got, err := codec.Decode(v1Tok)
+		if err != nil {
+			t.Fatalf("Decode v1p: %v", err)
+		}
+		if got.Version != 2 || got.TorBoxKey != "" {
+			t.Fatalf("expected v1 migration to v2 with cleared TorBoxKey, got %+v", got)
+		}
+		eps := got.EffectiveProviders()
+		if len(eps) != 1 || eps[0].Provider != debrid.ProviderTorBox || eps[0].APIKey != rawKey {
+			t.Fatalf("unexpected migrated providers: %+v", eps)
+		}
+		if got.EffectivePixeldrainMode() != PixeldrainAlways {
+			t.Fatalf("EffectivePixeldrainMode = %q, want always", got.EffectivePixeldrainMode())
+		}
+	})
+
+	t.Run("v1e encrypted signed migration", func(t *testing.T) {
+		codec, _ := NewConfigCodec(secret, password)
+		nonce := make([]byte, gcmNonceSize)
+		_, _ = rand.Read(nonce)
+		sealed := codec.aead.Seal(nonce, nonce, []byte(v1JSON), nil)
+		payload := "v1e." + base64.RawURLEncoding.EncodeToString(sealed)
+		v1Tok := payload + "." + signPayload(codec.hmacKey, payload)
+
+		got, err := codec.Decode(v1Tok)
+		if err != nil {
+			t.Fatalf("Decode v1e signed: %v", err)
+		}
+		if got.Version != 2 || len(got.EffectiveProviders()) != 1 || got.EffectiveProviders()[0].APIKey != rawKey {
+			t.Fatalf("unexpected migrated v1e config: %+v", got)
+		}
+		if got.AllowUncached || !got.P2PFallback || got.Seed != SeedYes {
+			t.Fatalf("unexpected options on migrated v1e: %+v", got)
+		}
+
+		// Re-encoding emits v2e.
+		v2Tok, err := codec.Encode(got)
+		if err != nil {
+			t.Fatalf("Encode migrated: %v", err)
+		}
+		if !strings.HasPrefix(v2Tok, "v2e.") {
+			t.Fatalf("re-encoded token = %q, want v2e.", v2Tok)
+		}
+	})
+
+	t.Run("v1p downgrade rejected when encryption enabled", func(t *testing.T) {
+		codec, _ := NewConfigCodec(secret, "")
+		v1Plain := "v1p." + base64.RawURLEncoding.EncodeToString([]byte(v1JSON))
+		if _, err := codec.Decode(v1Plain); !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("err = %v, want ErrInvalidToken", err)
+		}
+	})
 }
 
 func TestConfigCodec_DecodeSecurityFailures(t *testing.T) {
@@ -268,7 +345,7 @@ func TestConfigCodec_DecodeSecurityFailures(t *testing.T) {
 	encSignedB, _ := NewConfigCodec(secretB, passwordB)
 
 	cfg := DefaultUserConfig()
-	cfg.TorBoxKey = rawKey
+	cfg.Providers = []ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: rawKey}}
 
 	plainTok, err := plainCodec.Encode(cfg)
 	if err != nil {
@@ -295,15 +372,15 @@ func TestConfigCodec_DecodeSecurityFailures(t *testing.T) {
 	}
 	flipped := append([]byte(nil), rawCipher...)
 	flipped[len(flipped)-1] ^= 0x01
-	bitFlippedTok := "v1e." + base64.RawURLEncoding.EncodeToString(flipped)
+	bitFlippedTok := "v2e." + base64.RawURLEncoding.EncodeToString(flipped)
 
 	// Truncated nonce/body tokens.
-	truncNonceTok := "v1e." + base64.RawURLEncoding.EncodeToString(rawCipher[:8])
-	truncTagTok := "v1e." + base64.RawURLEncoding.EncodeToString(rawCipher[:gcmNonceSize+4])
+	truncNonceTok := "v2e." + base64.RawURLEncoding.EncodeToString(rawCipher[:8])
+	truncTagTok := "v2e." + base64.RawURLEncoding.EncodeToString(rawCipher[:gcmNonceSize+4])
 
 	// Tampered payload on signed token (signature preserved).
 	sigParts := strings.Split(encSignedTokA, ".")
-	tamperedSignedTok := "v1e." + encParts[1] + "." + sigParts[2]
+	tamperedSignedTok := "v2e." + encParts[1] + "." + sigParts[2]
 
 	// Non-canonical trailing padding bit flipped in 43-char HMAC signature.
 	const b64URLAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -312,12 +389,13 @@ func TestConfigCodec_DecodeSecurityFailures(t *testing.T) {
 	nonCanonSigTok := sigParts[0] + "." + sigParts[1] + "." + nonCanonSig
 
 	// Invalid JSON payload.
-	badJSONTok := "v1p." + base64.RawURLEncoding.EncodeToString([]byte(`{not-json`))
+	badJSONTok := "v2p." + base64.RawURLEncoding.EncodeToString([]byte(`{not-json`))
 
 	// Invalid schema fields.
-	badVerTok := "v1p." + base64.RawURLEncoding.EncodeToString([]byte(`{"v":2,"u":true,"p2p":true,"s":1}`))
-	badSeed0Tok := "v1p." + base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"u":true,"p2p":true,"s":0}`))
-	badSeed4Tok := "v1p." + base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"u":true,"p2p":true,"s":4}`))
+	badV1VerTok := "v1p." + base64.RawURLEncoding.EncodeToString([]byte(`{"v":2,"u":true,"p2p":true,"s":1}`))
+	badV2VerTok := "v2p." + base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"u":true,"p2p":true,"s":1}`))
+	badSeed0Tok := "v2p." + base64.RawURLEncoding.EncodeToString([]byte(`{"v":2,"u":true,"p2p":true,"s":0}`))
+	badSeed4Tok := "v2p." + base64.RawURLEncoding.EncodeToString([]byte(`{"v":2,"u":true,"p2p":true,"s":4}`))
 
 	tests := []struct {
 		name    string
@@ -329,9 +407,9 @@ func TestConfigCodec_DecodeSecurityFailures(t *testing.T) {
 		{name: "bit-flipped ciphertext", codec: encCodecA, token: bitFlippedTok, wantErr: ErrDecryptionFailed},
 		{name: "truncated nonce", codec: encCodecA, token: truncNonceTok, wantErr: ErrDecryptionFailed},
 		{name: "truncated tag", codec: encCodecA, token: truncTagTok, wantErr: ErrDecryptionFailed},
-		{name: "downgrade v1p to encrypted codec", codec: encCodecA, token: plainTok, wantErr: ErrInvalidToken},
-		{name: "v1e sent to plain codec", codec: plainCodec, token: encTokA, wantErr: ErrDecryptionFailed},
-		{name: "unknown prefix", codec: plainCodec, token: "v2p.abc", wantErr: ErrInvalidToken},
+		{name: "downgrade v2p to encrypted codec", codec: encCodecA, token: plainTok, wantErr: ErrInvalidToken},
+		{name: "v2e sent to plain codec", codec: plainCodec, token: encTokA, wantErr: ErrDecryptionFailed},
+		{name: "unknown prefix", codec: plainCodec, token: "v3p.abc", wantErr: ErrInvalidToken},
 		{name: "unexpected 3 parts when password unset", codec: plainCodec, token: plainSignedTokA, wantErr: ErrInvalidToken},
 		{name: "missing signature when password set", codec: encSignedA, token: encTokA, wantErr: ErrInvalidSignature},
 		{name: "extra dot part when password set", codec: encSignedA, token: encSignedTokA + ".extra", wantErr: ErrInvalidSignature},
@@ -339,10 +417,11 @@ func TestConfigCodec_DecodeSecurityFailures(t *testing.T) {
 		{name: "wrong password signature on plain token", codec: plainSignedB, token: plainSignedTokA, wantErr: ErrInvalidSignature},
 		{name: "tampered payload on signed token", codec: encSignedA, token: tamperedSignedTok, wantErr: ErrInvalidSignature},
 		{name: "non-canonical trailing signature bits", codec: encSignedA, token: nonCanonSigTok, wantErr: ErrInvalidSignature},
-		{name: "signed downgrade v1p to encrypted signed codec", codec: encSignedA, token: plainSignedTokA, wantErr: ErrInvalidToken},
-		{name: "invalid base64 body", codec: plainCodec, token: "v1p.!!!invalid!!!", wantErr: ErrInvalidToken},
+		{name: "signed downgrade v2p to encrypted signed codec", codec: encSignedA, token: plainSignedTokA, wantErr: ErrInvalidToken},
+		{name: "invalid base64 body", codec: plainCodec, token: "v2p.!!!invalid!!!", wantErr: ErrInvalidToken},
 		{name: "invalid json", codec: plainCodec, token: badJSONTok, wantErr: ErrInvalidConfig},
-		{name: "version mismatch", codec: plainCodec, token: badVerTok, wantErr: ErrInvalidConfig},
+		{name: "v1 token version mismatch", codec: plainCodec, token: badV1VerTok, wantErr: ErrInvalidConfig},
+		{name: "v2 token version mismatch", codec: plainCodec, token: badV2VerTok, wantErr: ErrInvalidConfig},
 		{name: "seed 0", codec: plainCodec, token: badSeed0Tok, wantErr: ErrInvalidConfig},
 		{name: "seed 4", codec: plainCodec, token: badSeed4Tok, wantErr: ErrInvalidConfig},
 		{name: "empty token", codec: plainCodec, token: "", wantErr: ErrInvalidToken},
@@ -400,42 +479,136 @@ func TestUserConfig_ValidateAndEncodeDefaults(t *testing.T) {
 		{
 			name: "default config valid",
 			in:   DefaultUserConfig(),
-			want: UserConfig{Version: 1, AllowUncached: true, P2PFallback: true, Seed: SeedAuto},
+			want: UserConfig{Version: 2, AllowUncached: true, P2PFallback: true, Seed: SeedAuto, PixeldrainMode: PixeldrainAlways},
 		},
 		{
 			name: "keyless forces p2p fallback",
-			in:   UserConfig{Version: 1, TorBoxKey: "   ", AllowUncached: false, P2PFallback: false, Seed: SeedYes},
-			want: UserConfig{Version: 1, TorBoxKey: "", AllowUncached: false, P2PFallback: true, Seed: SeedYes},
+			in:   UserConfig{Version: 2, TorBoxKey: "   ", AllowUncached: false, P2PFallback: false, Seed: SeedYes},
+			want: UserConfig{Version: 2, AllowUncached: false, P2PFallback: true, Seed: SeedYes},
 		},
 		{
-			name: "trims key whitespace",
+			name: "trims key whitespace and migrates v1 TorBoxKey",
 			in:   UserConfig{Version: 1, TorBoxKey: "  tb_trimmed_key  ", AllowUncached: true, P2PFallback: false, Seed: SeedNo},
-			want: UserConfig{Version: 1, TorBoxKey: "tb_trimmed_key", AllowUncached: true, P2PFallback: false, Seed: SeedNo},
+			want: UserConfig{
+				Version:       2,
+				Providers:     []ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: "tb_trimmed_key"}},
+				AllowUncached: true,
+				P2PFallback:   false,
+				Seed:          SeedNo,
+			},
+		},
+		{
+			name: "multi provider order preserved and normalized",
+			in: UserConfig{
+				Version: 2,
+				Providers: []ProviderConfig{
+					{Provider: " RealDebrid ", APIKey: "  rd_key  "},
+					{Provider: "torbox", APIKey: " tb_key "},
+				},
+				Seed:           SeedAuto,
+				PixeldrainMode: " FALLBACK ",
+			},
+			want: UserConfig{
+				Version: 2,
+				Providers: []ProviderConfig{
+					{Provider: debrid.ProviderRealDebrid, APIKey: "rd_key"},
+					{Provider: debrid.ProviderTorBox, APIKey: "tb_key"},
+				},
+				Seed:           SeedAuto,
+				PixeldrainMode: PixeldrainFallback,
+			},
+		},
+		{
+			name: "duplicate providers rejected",
+			in: UserConfig{
+				Version: 2,
+				Providers: []ProviderConfig{
+					{Provider: debrid.ProviderTorBox, APIKey: "k1"},
+					{Provider: "TORBOX", APIKey: "k2"},
+				},
+				Seed: SeedAuto,
+			},
+			wantErr: ErrInvalidConfig,
+		},
+		{
+			name: "unknown provider rejected",
+			in: UserConfig{
+				Version: 2,
+				Providers: []ProviderConfig{
+					{Provider: "unknown", APIKey: "k1"},
+				},
+				Seed: SeedAuto,
+			},
+			wantErr: ErrInvalidConfig,
+		},
+		{
+			name: "empty provider key rejected",
+			in: UserConfig{
+				Version: 2,
+				Providers: []ProviderConfig{
+					{Provider: debrid.ProviderRealDebrid, APIKey: "   "},
+				},
+				Seed: SeedAuto,
+			},
+			wantErr: ErrInvalidConfig,
+		},
+		{
+			name: "too many providers rejected",
+			in: UserConfig{
+				Version: 2,
+				Providers: []ProviderConfig{
+					{Provider: debrid.ProviderTorBox, APIKey: "1"},
+					{Provider: debrid.ProviderRealDebrid, APIKey: "2"},
+					{Provider: debrid.ProviderAllDebrid, APIKey: "3"},
+					{Provider: debrid.ProviderPremiumize, APIKey: "4"},
+					{Provider: debrid.ProviderDebridLink, APIKey: "5"},
+					{Provider: debrid.ProviderTorBox, APIKey: "6"},
+				},
+				Seed: SeedAuto,
+			},
+			wantErr: ErrInvalidConfig,
+		},
+		{
+			name:    "invalid pixeldrain mode rejected",
+			in:      UserConfig{Version: 2, Seed: SeedAuto, PixeldrainMode: "invalid"},
+			wantErr: ErrInvalidConfig,
 		},
 		{
 			name:    "version mismatch",
-			in:      UserConfig{Version: 2, Seed: SeedAuto},
+			in:      UserConfig{Version: 3, Seed: SeedAuto},
 			wantErr: ErrInvalidConfig,
 		},
 		{
 			name:    "seed 0 rejected",
-			in:      UserConfig{Version: 1, Seed: 0},
+			in:      UserConfig{Version: 2, Seed: 0},
 			wantErr: ErrInvalidConfig,
 		},
 		{
 			name:    "seed 4 rejected",
-			in:      UserConfig{Version: 1, Seed: 4},
+			in:      UserConfig{Version: 2, Seed: 4},
 			wantErr: ErrInvalidConfig,
 		},
 		{
-			name:    "oversized key rejected",
-			in:      UserConfig{Version: 1, TorBoxKey: strings.Repeat("a", 257), Seed: SeedAuto},
+			name: "oversized key rejected",
+			in: UserConfig{
+				Version:   2,
+				Providers: []ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: strings.Repeat("a", 257)}},
+				Seed:      SeedAuto,
+			},
 			wantErr: ErrInvalidConfig,
 		},
 		{
 			name: "max length 256 accepted",
-			in:   UserConfig{Version: 1, TorBoxKey: strings.Repeat("a", 256), Seed: SeedAuto},
-			want: UserConfig{Version: 1, TorBoxKey: strings.Repeat("a", 256), Seed: SeedAuto},
+			in: UserConfig{
+				Version:   2,
+				Providers: []ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: strings.Repeat("a", 256)}},
+				Seed:      SeedAuto,
+			},
+			want: UserConfig{
+				Version:   2,
+				Providers: []ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: strings.Repeat("a", 256)}},
+				Seed:      SeedAuto,
+			},
 		},
 	}
 
@@ -459,7 +632,7 @@ func TestUserConfig_ValidateAndEncodeDefaults(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected err: %v", err)
 			}
-			if cfg != tc.want {
+			if !reflect.DeepEqual(cfg, tc.want) {
 				t.Fatalf("got %+v, want %+v", cfg, tc.want)
 			}
 		})
@@ -473,25 +646,35 @@ func TestDecodeForEdit(t *testing.T) {
 	}
 
 	tests := []struct {
-		name     string
-		key      string
-		wantHas  bool
-		wantMask string
+		name      string
+		providers []ProviderConfig
+		wantHas   bool
+		wantMask  string
 	}{
-		{name: "keyless", key: "", wantHas: false, wantMask: ""},
-		{name: "short key len 4", key: "abcd", wantHas: true, wantMask: "••••"},
-		{name: "regular key", key: "mysecretkey9876", wantHas: true, wantMask: "••••9876"},
-		{name: "tb prefixed key", key: "tb_live_12345678wxyz", wantHas: true, wantMask: "tb_••••wxyz"},
+		{name: "keyless", providers: nil, wantHas: false, wantMask: ""},
+		{name: "short key len 4", providers: []ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: "abcd"}}, wantHas: true, wantMask: "••••"},
+		{name: "regular key", providers: []ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: "mysecretkey9876"}}, wantHas: true, wantMask: "••••9876"},
+		{name: "tb prefixed key", providers: []ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: "tb_live_12345678wxyz"}}, wantHas: true, wantMask: "tb_••••wxyz"},
+		{
+			name: "multi provider masked order",
+			providers: []ProviderConfig{
+				{Provider: debrid.ProviderRealDebrid, APIKey: "rd_secret_1111"},
+				{Provider: debrid.ProviderTorBox, APIKey: "tb_live_2222"},
+			},
+			wantHas:  true,
+			wantMask: "tb_••••2222",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := UserConfig{
-				Version:       1,
-				TorBoxKey:     tc.key,
-				AllowUncached: false,
-				P2PFallback:   true,
-				Seed:          SeedYes,
+				Version:        2,
+				Providers:      tc.providers,
+				AllowUncached:  false,
+				P2PFallback:    true,
+				Seed:           SeedYes,
+				PixeldrainMode: PixeldrainOff,
 			}
 			tok, err := codec.Encode(cfg)
 			if err != nil {
@@ -501,7 +684,7 @@ func TestDecodeForEdit(t *testing.T) {
 			if err != nil {
 				t.Fatalf("DecodeForEdit: %v", err)
 			}
-			if edit.Version != 1 || edit.AllowUncached != false || edit.P2PFallback != true || edit.Seed != SeedYes {
+			if edit.Version != 2 || edit.AllowUncached != false || edit.P2PFallback != true || edit.Seed != SeedYes || edit.PixeldrainMode != PixeldrainOff {
 				t.Fatalf("unexpected editable fields: %+v", edit)
 			}
 			if edit.HasTorBoxKey != tc.wantHas {
@@ -510,8 +693,16 @@ func TestDecodeForEdit(t *testing.T) {
 			if edit.MaskedKey != tc.wantMask {
 				t.Fatalf("MaskedKey = %q, want %q", edit.MaskedKey, tc.wantMask)
 			}
-			if tc.key != "" && strings.Contains(edit.MaskedKey, tc.key) {
-				t.Fatalf("MaskedKey leaked full key: %q", edit.MaskedKey)
+			if len(edit.MaskedProviders) != len(tc.providers) {
+				t.Fatalf("len(MaskedProviders) = %d, want %d", len(edit.MaskedProviders), len(tc.providers))
+			}
+			for i, p := range tc.providers {
+				if edit.MaskedProviders[i].Provider != p.Provider {
+					t.Fatalf("provider[%d] = %q, want %q", i, edit.MaskedProviders[i].Provider, p.Provider)
+				}
+				if strings.Contains(edit.MaskedProviders[i].MaskedKey, p.APIKey) {
+					t.Fatalf("MaskedKey leaked full key: %q", edit.MaskedProviders[i].MaskedKey)
+				}
 			}
 		})
 	}

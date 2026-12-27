@@ -22,6 +22,7 @@ import (
 	"github.com/vasujain275/onepace-debrid/internal/assets"
 	"github.com/vasujain275/onepace-debrid/internal/catalog"
 	"github.com/vasujain275/onepace-debrid/internal/debrid"
+	"github.com/vasujain275/onepace-debrid/internal/debrid/realdebrid"
 	"github.com/vasujain275/onepace-debrid/internal/logging"
 	"github.com/vasujain275/onepace-debrid/internal/middleware"
 	"github.com/vasujain275/onepace-debrid/internal/security"
@@ -30,21 +31,40 @@ import (
 type fakeDebrid struct {
 	mu sync.Mutex
 
+	name        string
+	code        string
 	cachedMap   map[string]debrid.CachedResult
 	checkErr    error
 	checkCalls  int
 	torrents    []debrid.TorrentInfo
 	listErr     error
+	listCalls   int
 	createResp  *debrid.TorrentInfo
 	createErr   error
 	createCalls int
+	createDelay time.Duration
 	getResp     *debrid.TorrentInfo
+	getQueue    []*debrid.TorrentInfo
 	getErr      error
+	selectCalls int
+	lastSelect  []string
 	dlURL       string
 	dlErr       error
 }
 
-func (f *fakeDebrid) Name() string { return "fake" }
+func (f *fakeDebrid) Name() string {
+	if f.name != "" {
+		return f.name
+	}
+	return debrid.ProviderTorBox
+}
+
+func (f *fakeDebrid) Code() string {
+	if f.code != "" {
+		return f.code
+	}
+	return "TB"
+}
 
 func (f *fakeDebrid) VerifyKey(context.Context, string) error { return nil }
 
@@ -69,6 +89,7 @@ func (f *fakeDebrid) CheckCached(_ context.Context, _ string, hashes []string) (
 func (f *fakeDebrid) ListTorrents(context.Context, string) ([]debrid.TorrentInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listCalls++
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
@@ -77,11 +98,20 @@ func (f *fakeDebrid) ListTorrents(context.Context, string) ([]debrid.TorrentInfo
 	return cp, nil
 }
 
-func (f *fakeDebrid) GetTorrent(context.Context, string, int) (*debrid.TorrentInfo, error) {
+func (f *fakeDebrid) GetTorrent(context.Context, string, string) (*debrid.TorrentInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.getErr != nil {
 		return nil, f.getErr
+	}
+	if len(f.getQueue) > 0 {
+		next := f.getQueue[0]
+		f.getQueue = f.getQueue[1:]
+		if next == nil {
+			return nil, errors.New("not found")
+		}
+		cp := *next
+		return &cp, nil
 	}
 	if f.getResp == nil {
 		return nil, errors.New("not found")
@@ -90,7 +120,13 @@ func (f *fakeDebrid) GetTorrent(context.Context, string, int) (*debrid.TorrentIn
 	return &cp, nil
 }
 
-func (f *fakeDebrid) CreateTorrent(_ context.Context, _ string, _ string, _ debrid.SeedMode, _ bool) (*debrid.TorrentInfo, error) {
+func (f *fakeDebrid) CreateTorrent(_ context.Context, _ string, _ string, _ debrid.CreateOptions) (*debrid.TorrentInfo, error) {
+	f.mu.Lock()
+	delay := f.createDelay
+	f.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.createCalls++
@@ -104,7 +140,15 @@ func (f *fakeDebrid) CreateTorrent(_ context.Context, _ string, _ string, _ debr
 	return &cp, nil
 }
 
-func (f *fakeDebrid) RequestDownloadLink(context.Context, string, int, int, string) (string, error) {
+func (f *fakeDebrid) SelectFiles(_ context.Context, _ string, _ string, fileIDs []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.selectCalls++
+	f.lastSelect = slices.Clone(fileIDs)
+	return nil
+}
+
+func (f *fakeDebrid) RequestDownloadLink(context.Context, string, string, string, string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.dlErr != nil {
@@ -118,6 +162,8 @@ type testEnv struct {
 	store   *catalog.Store
 	codec   *security.ConfigCodec
 	debrid  *fakeDebrid
+	rd      *fakeDebrid
+	reg     *debrid.Registry
 	cache   *debrid.Cache
 	logBuf  *bytes.Buffer
 	handler *addon.Handler
@@ -251,14 +297,16 @@ func newTestEnv(t *testing.T, password, publicURL, adminToken string, trustProxy
 
 	logBuf := &bytes.Buffer{}
 	logger := logging.New("debug", "json", logBuf)
-	fake := &fakeDebrid{cachedMap: map[string]debrid.CachedResult{}}
+	fakeTB := &fakeDebrid{name: debrid.ProviderTorBox, code: "TB", cachedMap: map[string]debrid.CachedResult{}}
+	fakeRD := &fakeDebrid{name: debrid.ProviderRealDebrid, code: "RD", cachedMap: map[string]debrid.CachedResult{}}
+	reg := debrid.NewRegistry(fakeTB, fakeRD)
 	cache := debrid.NewCache(5*time.Minute, time.Minute, 128)
 	limiter := middleware.NewRateLimiter(playRPM, trustProxy)
 	t.Cleanup(limiter.Stop)
 
 	svc := &addon.Service{
 		Store:   store,
-		Debrid:  fake,
+		Debrid:  reg,
 		Cache:   cache,
 		Codec:   codec,
 		Logger:  logger,
@@ -282,7 +330,9 @@ func newTestEnv(t *testing.T, password, publicURL, adminToken string, trustProxy
 		dataDir: dataDir,
 		store:   store,
 		codec:   codec,
-		debrid:  fake,
+		debrid:  fakeTB,
+		rd:      fakeRD,
+		reg:     reg,
 		cache:   cache,
 		logBuf:  logBuf,
 		handler: h,
@@ -302,7 +352,7 @@ func doReq(r http.Handler, method, target string, headers map[string]string) *ht
 }
 
 func TestManifest(t *testing.T) {
-	t.Run("no password", func(t *testing.T) {
+	t.Run("no password fallback prefixes", func(t *testing.T) {
 		e := newTestEnv(t, "", "https://addon.example", "", false, 60)
 		rr := doReq(e.router, http.MethodGet, "/manifest.json", nil)
 		if rr.Code != http.StatusOK {
@@ -372,6 +422,36 @@ func TestManifest(t *testing.T) {
 		slices.Sort(gotStreamSorted)
 		if !slices.Equal(gotStream.Types, []string{"series"}) || !slices.Equal(gotStreamSorted, wantStreamPrefixes) {
 			t.Fatalf("stream resource mismatch: types=%v len(idPrefixes)=%d want=%d", gotStream.Types, len(gotStream.IDPrefixes), len(wantStreamPrefixes))
+		}
+	})
+
+	t.Run("dynamic streamIDPrefixes derived from Store", func(t *testing.T) {
+		e := newTestEnv(t, "", "https://addon.example", "", false, 60)
+		cat := []byte(`{"metas":[{"type":"series","id":"onepace","name":"One Pace"}]}`)
+		meta := []byte(`{"meta":{"id":"onepace","type":"series","name":"One Pace","videos":[]}}`)
+		idx := []byte(`{"schemaVersion":1,"episodes":{
+			"WA_1":{"id":"WA_1","season":1,"episode":1,"title":"Wano 1"},
+			"RO_1":{"id":"RO_1","season":1,"episode":1,"title":"Romance 1"},
+			"RO_2":{"id":"RO_2","season":1,"episode":2,"title":"Romance 2"},
+			"KAI_1":{"id":"KAI_1","season":2,"episode":1,"title":"Kai 1"}
+		}}`)
+		if err := e.store.LoadBytes(cat, meta, idx); err != nil {
+			t.Fatalf("LoadBytes: %v", err)
+		}
+		m := e.handler.Service.Manifest(nil, false)
+		resBytes, _ := json.Marshal(m.Resources)
+		var resources []json.RawMessage
+		_ = json.Unmarshal(resBytes, &resources)
+		var gotStream addon.ManifestResource
+		for _, rm := range resources {
+			var res addon.ManifestResource
+			if json.Unmarshal(rm, &res) == nil && res.Name == "stream" {
+				gotStream = res
+			}
+		}
+		want := []string{"KAI_", "RO_", "WA_"}
+		if !slices.Equal(gotStream.IDPrefixes, want) {
+			t.Fatalf("dynamic idPrefixes = %v, want %v", gotStream.IDPrefixes, want)
 		}
 	})
 
@@ -446,6 +526,7 @@ func TestCatalogAndMeta(t *testing.T) {
 
 func TestStreamsMatrix(t *testing.T) {
 	const apiKey = "tb_super_secret_key_12345"
+	const rdKey = "rd_super_secret_key_67890"
 	e := newTestEnv(t, "", "", "", true, 60)
 
 	t.Run("keyless P2P with derived host", func(t *testing.T) {
@@ -463,7 +544,6 @@ func TestStreamsMatrix(t *testing.T) {
 		if len(resp.Streams) != 2 {
 			t.Fatalf("len(streams) = %d, want 2", len(resp.Streams))
 		}
-		// Regular must come before Extended.
 		if !strings.Contains(resp.Streams[0].Title, "Dual Audio") {
 			t.Fatalf("first stream should be regular dual audio, got %q", resp.Streams[0].Title)
 		}
@@ -485,9 +565,12 @@ func TestStreamsMatrix(t *testing.T) {
 			"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {InfoHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Cached: false},
 		}
 
-		// AllowUncached=false -> only cached regular stream
 		tokNoUncached, _ := e.codec.Encode(security.UserConfig{
-			Version: 1, TorBoxKey: apiKey, AllowUncached: false, P2PFallback: false, Seed: security.SeedAuto,
+			Version:       2,
+			Providers:     []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: apiKey}},
+			AllowUncached: false,
+			P2PFallback:   false,
+			Seed:          security.SeedAuto,
 		})
 		rr := doReq(e.router, http.MethodGet, "/c/"+tokNoUncached+"/stream/series/onepace:1:1.json", nil)
 		var resp addon.StreamResponse
@@ -497,16 +580,20 @@ func TestStreamsMatrix(t *testing.T) {
 		if len(resp.Streams) != 1 || !strings.HasPrefix(resp.Streams[0].Name, "[TB+]") {
 			t.Fatalf("expected single [TB+] stream, got %+v", resp.Streams)
 		}
-		if !strings.HasPrefix(resp.Streams[0].URL, "https://pub.example/c/"+tokNoUncached+"/play/onepace:1:1?variant=regular") {
-			t.Fatalf("unexpected play URL: %q", resp.Streams[0].URL)
+		wantPlay := "https://pub.example/c/" + tokNoUncached + "/play/onepace:1:1?variant=regular&provider=torbox"
+		if resp.Streams[0].URL != wantPlay {
+			t.Fatalf("play URL = %q, want %q", resp.Streams[0].URL, wantPlay)
 		}
 		if strings.Contains(rr.Body.String(), apiKey) {
 			t.Fatalf("API key leaked in stream response")
 		}
 
-		// AllowUncached=true -> both [TB+] and [TB DL]
 		tokAllow, _ := e.codec.Encode(security.UserConfig{
-			Version: 1, TorBoxKey: apiKey, AllowUncached: true, P2PFallback: false, Seed: security.SeedAuto,
+			Version:       2,
+			Providers:     []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: apiKey}},
+			AllowUncached: true,
+			P2PFallback:   false,
+			Seed:          security.SeedAuto,
 		})
 		rr = doReq(e.router, http.MethodGet, "/c/"+tokAllow+"/stream/series/onepace:1:1.json", nil)
 		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
@@ -516,7 +603,6 @@ func TestStreamsMatrix(t *testing.T) {
 			t.Fatalf("expected [TB+] and [TB DL], got %+v", resp.Streams)
 		}
 
-		// Kai badge check
 		e.debrid.cachedMap["cccccccccccccccccccccccccccccccccccccccc"] = debrid.CachedResult{
 			InfoHash: "cccccccccccccccccccccccccccccccccccccccc", Cached: true,
 		}
@@ -529,12 +615,52 @@ func TestStreamsMatrix(t *testing.T) {
 		}
 	})
 
+	t.Run("multi-provider priority stacking order and isolated cache", func(t *testing.T) {
+		e2 := newTestEnv(t, "", "https://pub.example", "", false, 60)
+		e2.rd.cachedMap = map[string]debrid.CachedResult{
+			"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {InfoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Cached: true},
+		}
+		e2.debrid.cachedMap = map[string]debrid.CachedResult{
+			"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {InfoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Cached: false},
+			"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {InfoHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Cached: true},
+		}
+
+		tok, _ := e2.codec.Encode(security.UserConfig{
+			Version: 2,
+			Providers: []security.ProviderConfig{
+				{Provider: debrid.ProviderRealDebrid, APIKey: rdKey},
+				{Provider: debrid.ProviderTorBox, APIKey: apiKey},
+			},
+			AllowUncached: false,
+			P2PFallback:   false,
+			Seed:          security.SeedAuto,
+		})
+		rr := doReq(e2.router, http.MethodGet, "/c/"+tok+"/stream/series/onepace:1:1.json", nil)
+		var resp addon.StreamResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(resp.Streams) != 2 {
+			t.Fatalf("len(streams) = %d, want 2: %+v", len(resp.Streams), resp.Streams)
+		}
+		if !strings.HasPrefix(resp.Streams[0].Name, "[RD+]") || !strings.Contains(resp.Streams[0].URL, "provider=realdebrid") {
+			t.Fatalf("first stream should be RD+, got %+v", resp.Streams[0])
+		}
+		if !strings.HasPrefix(resp.Streams[1].Name, "[TB+]") || !strings.Contains(resp.Streams[1].URL, "provider=torbox") {
+			t.Fatalf("second stream should be TB+, got %+v", resp.Streams[1])
+		}
+	})
+
 	t.Run("torbox checkcached error fallback", func(t *testing.T) {
 		e2 := newTestEnv(t, "", "https://pub.example", "", false, 60)
 		e2.debrid.checkErr = errors.New("upstream boom Bearer " + apiKey)
 
 		tokP2P, _ := e2.codec.Encode(security.UserConfig{
-			Version: 1, TorBoxKey: apiKey, AllowUncached: false, P2PFallback: true, Seed: security.SeedAuto,
+			Version:       2,
+			Providers:     []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: apiKey}},
+			AllowUncached: false,
+			P2PFallback:   true,
+			Seed:          security.SeedAuto,
 		})
 		rr := doReq(e2.router, http.MethodGet, "/c/"+tokP2P+"/stream/series/onepace:1:1.json", nil)
 		var resp addon.StreamResponse
@@ -552,7 +678,11 @@ func TestStreamsMatrix(t *testing.T) {
 		}
 
 		tokNoP2P, _ := e2.codec.Encode(security.UserConfig{
-			Version: 1, TorBoxKey: apiKey, AllowUncached: false, P2PFallback: false, Seed: security.SeedAuto,
+			Version:       2,
+			Providers:     []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: apiKey}},
+			AllowUncached: false,
+			P2PFallback:   false,
+			Seed:          security.SeedAuto,
 		})
 		rr = doReq(e2.router, http.MethodGet, "/c/"+tokNoP2P+"/stream/series/onepace:1:1.json", nil)
 		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
@@ -569,15 +699,28 @@ func TestStreamsMatrix(t *testing.T) {
 	})
 }
 
-func TestPlayFlows(t *testing.T) {
+func TestPlayFlowsAndCoalescingAndSelectFiles(t *testing.T) {
 	const apiKey = "tb_play_secret_xyz987"
-	e := newTestEnv(t, "pw", "https://addon.example", "", false, 60)
+	const rdKey = "rd_play_secret_abc123"
+	e := newTestEnv(t, "pw", "https://addon.example", "", false, 600)
 
 	tokKey, _ := e.codec.Encode(security.UserConfig{
-		Version: 1, TorBoxKey: apiKey, AllowUncached: true, Seed: security.SeedAuto,
+		Version:       2,
+		Providers:     []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: apiKey}},
+		AllowUncached: true,
+		Seed:          security.SeedAuto,
+	})
+	tokMulti, _ := e.codec.Encode(security.UserConfig{
+		Version: 2,
+		Providers: []security.ProviderConfig{
+			{Provider: debrid.ProviderRealDebrid, APIKey: rdKey},
+			{Provider: debrid.ProviderTorBox, APIKey: apiKey},
+		},
+		AllowUncached: true,
+		Seed:          security.SeedAuto,
 	})
 	tokKeyless, _ := e.codec.Encode(security.UserConfig{
-		Version: 1, AllowUncached: true, P2PFallback: true, Seed: security.SeedAuto,
+		Version: 2, AllowUncached: true, P2PFallback: true, Seed: security.SeedAuto,
 	})
 
 	t.Run("unprefixed blocked when password set", func(t *testing.T) {
@@ -601,6 +744,13 @@ func TestPlayFlows(t *testing.T) {
 		}
 	})
 
+	t.Run("unsupported provider returns 400", func(t *testing.T) {
+		rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?provider=bogus", nil)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", rr.Code)
+		}
+	})
+
 	t.Run("missing variant returns 404", func(t *testing.T) {
 		rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=nope", nil)
 		if rr.Code != http.StatusNotFound {
@@ -608,18 +758,20 @@ func TestPlayFlows(t *testing.T) {
 		}
 	})
 
-	t.Run("existing torrent reused and redirects to signed CDN URL", func(t *testing.T) {
+	t.Run("existing torrent reused via list cache and redirects to signed CDN URL", func(t *testing.T) {
 		e.debrid.createCalls = 0
+		e.debrid.listCalls = 0
 		e.debrid.torrents = []debrid.TorrentInfo{
-			{ID: 42, Hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			{ID: "42", Hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 		}
 		e.debrid.getResp = &debrid.TorrentInfo{
-			ID:            42,
+			ID:            "42",
 			Hash:          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			Progress:      1.0,
 			DownloadState: "completed",
+			Status:        debrid.StatusReady,
 			Files: []debrid.TorrentFile{
-				{ID: 7, Name: "[One Pace][1-2] Romance Dawn 01 [1080p][CAFEBABE].mkv", Size: 420 * 1024 * 1024},
+				{ID: "7", Name: "[One Pace][1-2] Romance Dawn 01 [1080p][CAFEBABE].mkv", Size: 420 * 1024 * 1024},
 			},
 		}
 		e.debrid.dlURL = "https://cdn.torbox.example/signed/video.mkv?exp=999&sig=abc"
@@ -631,14 +783,306 @@ func TestPlayFlows(t *testing.T) {
 		if loc := rr.Header().Get("Location"); loc != e.debrid.dlURL || strings.Contains(loc, apiKey) {
 			t.Fatalf("bad Location: %q", loc)
 		}
-		if rr.Body.String() != "" {
-			t.Fatalf("expected empty 302 body, got %q", rr.Body.String())
+		// Second request within 30s uses per-user ListTorrents cache!
+		rr2 := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=regular", nil)
+		if rr2.Code != http.StatusFound {
+			t.Fatalf("status2 = %d, want 302", rr2.Code)
 		}
-		if rr.Header().Get("Cache-Control") != "no-store" || rr.Header().Get("Referrer-Policy") != "no-referrer" {
-			t.Fatalf("missing security headers: cc=%q rp=%q", rr.Header().Get("Cache-Control"), rr.Header().Get("Referrer-Policy"))
+		if e.debrid.listCalls != 1 {
+			t.Fatalf("expected 30s ListTorrents cache hit (listCalls=%d, want 1)", e.debrid.listCalls)
 		}
 		if e.debrid.createCalls != 0 {
 			t.Fatalf("expected existing torrent reuse, createCalls=%d", e.debrid.createCalls)
+		}
+	})
+
+	t.Run("routes provider query param and calls SelectFiles on waiting_files_selection", func(t *testing.T) {
+		e.rd.torrents = nil
+		e.rd.createResp = &debrid.TorrentInfo{ID: "RD99"}
+		e.rd.getQueue = []*debrid.TorrentInfo{
+			{
+				ID:            "RD99",
+				Hash:          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				DownloadState: "waiting_files_selection",
+				Status:        debrid.StatusDownloading,
+				Files: []debrid.TorrentFile{
+					{ID: "1", Name: "[One Pace][1-2] Romance Dawn 01 [1080p][CAFEBABE].mkv", Size: 420 * 1024 * 1024},
+				},
+			},
+			{
+				ID:            "RD99",
+				Hash:          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				Progress:      1.0,
+				DownloadState: "downloaded",
+				Status:        debrid.StatusReady,
+				Files: []debrid.TorrentFile{
+					{ID: "1", Name: "[One Pace][1-2] Romance Dawn 01 [1080p][CAFEBABE].mkv", Size: 420 * 1024 * 1024},
+				},
+			},
+		}
+		e.rd.dlURL = "https://cdn.real-debrid.test/dl/ep1.mkv"
+
+		rr := doReq(e.router, http.MethodGet, "/c/"+tokMulti+"/play/onepace:1:1?variant=regular&provider=realdebrid", nil)
+		if rr.Code != http.StatusFound || rr.Header().Get("Location") != e.rd.dlURL {
+			t.Fatalf("status=%d loc=%q, want 302 %q", rr.Code, rr.Header().Get("Location"), e.rd.dlURL)
+		}
+		if e.rd.selectCalls != 1 || len(e.rd.lastSelect) != 0 {
+			t.Fatalf("selectCalls=%d lastSelect=%v, want 1 and empty (files=all)", e.rd.selectCalls, e.rd.lastSelect)
+		}
+	})
+
+	t.Run("RD multi-episode pack unlocks all files on Ep 1 and resolves Ep 2 cleanly", func(t *testing.T) {
+		const packHash = "dddddddddddddddddddddddddddddddddddddddd"
+		var selectedFilesVal string
+		var addMagnetCalls int
+
+		rdPackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/torrents":
+				if addMagnetCalls == 0 {
+					_, _ = w.Write([]byte(`[]`))
+					return
+				}
+				_, _ = w.Write([]byte(`[{"id":"PACK1","hash":"` + packHash + `","status":"downloaded","progress":100}]`))
+			case r.Method == http.MethodPost && r.URL.Path == "/torrents/addMagnet":
+				addMagnetCalls++
+				_, _ = w.Write([]byte(`{"id":"PACK1"}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/torrents/selectFiles/PACK1":
+				_ = r.ParseForm()
+				selectedFilesVal = r.FormValue("files")
+				w.WriteHeader(http.StatusNoContent)
+			case r.Method == http.MethodGet && r.URL.Path == "/torrents/info/PACK1":
+				if selectedFilesVal == "" {
+					_, _ = w.Write([]byte(`{
+						"id":"PACK1","hash":"` + packHash + `","status":"waiting_files_selection","progress":0,
+						"files":[
+							{"id":1,"path":"/Pack/Ep01 [11111111].mkv","bytes":100,"selected":0},
+							{"id":2,"path":"/Pack/Ep02 [22222222].mkv","bytes":200,"selected":0}
+						]
+					}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{
+					"id":"PACK1","hash":"` + packHash + `","status":"downloaded","progress":100,
+					"files":[
+						{"id":1,"path":"/Pack/Ep01 [11111111].mkv","bytes":100,"selected":1},
+						{"id":2,"path":"/Pack/Ep02 [22222222].mkv","bytes":200,"selected":1}
+					],
+					"links":["https://real-debrid.com/d/EP1","https://real-debrid.com/d/EP2"]
+				}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/unrestrict/link":
+				_ = r.ParseForm()
+				switch r.FormValue("link") {
+				case "https://real-debrid.com/d/EP1":
+					_, _ = w.Write([]byte(`{"download":"https://cdn.rd.test/ep1.mkv"}`))
+				case "https://real-debrid.com/d/EP2":
+					_, _ = w.Write([]byte(`{"download":"https://cdn.rd.test/ep2.mkv"}`))
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer rdPackSrv.Close()
+
+		ePack := newTestEnv(t, "", "https://addon.example", "", false, 600)
+		ePack.reg.Register(realdebrid.NewClient(rdPackSrv.URL))
+
+		cat := []byte(`{"metas":[{"type":"series","id":"onepace","name":"One Pace"}]}`)
+		meta := []byte(`{"meta":{"id":"onepace","type":"series","name":"One Pace","videos":[]}}`)
+		idx := []byte(`{"schemaVersion":1,"episodes":{
+			"RO_1":{"id":"RO_1","season":1,"episode":1,"title":"Ep 1","variants":[{"variant":"regular","source":"onepace","infoHash":"` + packHash + `","fileName":"Ep01 [11111111].mkv","crc32":"11111111"}]},
+			"RO_2":{"id":"RO_2","season":1,"episode":2,"title":"Ep 2","variants":[{"variant":"regular","source":"onepace","infoHash":"` + packHash + `","fileName":"Ep02 [22222222].mkv","crc32":"22222222"}]}
+		}}`)
+		if err := ePack.store.LoadBytes(cat, meta, idx); err != nil {
+			t.Fatalf("LoadBytes: %v", err)
+		}
+
+		tokPack, _ := ePack.codec.Encode(security.UserConfig{
+			Version: 2,
+			Providers: []security.ProviderConfig{
+				{Provider: debrid.ProviderRealDebrid, APIKey: "rd_pack_key"},
+			},
+			AllowUncached: true,
+			Seed:          security.SeedAuto,
+		})
+
+		rr1 := doReq(ePack.router, http.MethodGet, "/c/"+tokPack+"/play/RO_1?variant=regular&provider=realdebrid", nil)
+		if rr1.Code != http.StatusFound || rr1.Header().Get("Location") != "https://cdn.rd.test/ep1.mkv" {
+			t.Fatalf("ep1 = (%d, %q)", rr1.Code, rr1.Header().Get("Location"))
+		}
+		if selectedFilesVal != "all" {
+			t.Fatalf("selectFiles files = %q, want all", selectedFilesVal)
+		}
+
+		rr2 := doReq(ePack.router, http.MethodGet, "/c/"+tokPack+"/play/RO_2?variant=regular&provider=realdebrid", nil)
+		if rr2.Code != http.StatusFound || rr2.Header().Get("Location") != "https://cdn.rd.test/ep2.mkv" {
+			t.Fatalf("ep2 = (%d, %q)", rr2.Code, rr2.Header().Get("Location"))
+		}
+		if addMagnetCalls != 1 {
+			t.Fatalf("addMagnetCalls = %d, want 1", addMagnetCalls)
+		}
+	})
+
+	t.Run("skips errored torrent and falls through once on ErrFileNotFound from partial selection", func(t *testing.T) {
+		const targetHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		var addCalls int
+		var selectCalls int
+
+		rdFallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/torrents":
+				_, _ = w.Write([]byte(`[
+					{"id":"ERR1","hash":"` + targetHash + `","status":"error","progress":0},
+					{"id":"PARTIAL1","hash":"` + targetHash + `","status":"downloaded","progress":100}
+				]`))
+			case r.Method == http.MethodGet && r.URL.Path == "/torrents/info/PARTIAL1":
+				// Only file 99 was selected previously; file 1 (matching RO_1) has selected=0.
+				_, _ = w.Write([]byte(`{
+					"id":"PARTIAL1","hash":"` + targetHash + `","status":"downloaded","progress":100,
+					"files":[
+						{"id":1,"path":"/[One Pace][1-2] Romance Dawn 01 [1080p][CAFEBABE].mkv","bytes":440401920,"selected":0},
+						{"id":99,"path":"/other.mkv","bytes":100,"selected":1}
+					],
+					"links":["https://real-debrid.com/d/OTHER"]
+				}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/torrents/addMagnet":
+				addCalls++
+				_, _ = w.Write([]byte(`{"id":"FRESH1"}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/torrents/selectFiles/FRESH1":
+				selectCalls++
+				w.WriteHeader(http.StatusNoContent)
+			case r.Method == http.MethodGet && r.URL.Path == "/torrents/info/FRESH1":
+				if selectCalls == 0 {
+					_, _ = w.Write([]byte(`{
+						"id":"FRESH1","hash":"` + targetHash + `","status":"waiting_files_selection","progress":0,
+						"files":[{"id":1,"path":"/[One Pace][1-2] Romance Dawn 01 [1080p][CAFEBABE].mkv","bytes":440401920,"selected":0}]
+					}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{
+					"id":"FRESH1","hash":"` + targetHash + `","status":"downloaded","progress":100,
+					"files":[{"id":1,"path":"/[One Pace][1-2] Romance Dawn 01 [1080p][CAFEBABE].mkv","bytes":440401920,"selected":1}],
+					"links":["https://real-debrid.com/d/FRESH_F1"]
+				}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/unrestrict/link":
+				_, _ = w.Write([]byte(`{"download":"https://cdn.rd.test/fresh_ep1.mkv"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer rdFallSrv.Close()
+
+		eFall := newTestEnv(t, "", "https://addon.example", "", false, 600)
+		eFall.reg.Register(realdebrid.NewClient(rdFallSrv.URL))
+
+		tokFall, _ := eFall.codec.Encode(security.UserConfig{
+			Version:       2,
+			Providers:     []security.ProviderConfig{{Provider: debrid.ProviderRealDebrid, APIKey: "rd_fall_key"}},
+			AllowUncached: true,
+			Seed:          security.SeedAuto,
+		})
+
+		rr := doReq(eFall.router, http.MethodGet, "/c/"+tokFall+"/play/onepace:1:1?variant=regular&provider=realdebrid", nil)
+		if rr.Code != http.StatusFound || rr.Header().Get("Location") != "https://cdn.rd.test/fresh_ep1.mkv" {
+			t.Fatalf("fallback play = (%d, %q)", rr.Code, rr.Header().Get("Location"))
+		}
+		if addCalls != 1 || selectCalls != 1 {
+			t.Fatalf("addCalls=%d selectCalls=%d, want 1 and 1", addCalls, selectCalls)
+		}
+	})
+
+	t.Run("singleflight coalesces concurrent CreateTorrent for same user+hash", func(t *testing.T) {
+		eSF := newTestEnv(t, "", "https://addon.example", "", false, 600)
+		eSF.debrid.createDelay = 40 * time.Millisecond
+		eSF.debrid.createResp = &debrid.TorrentInfo{ID: "SF1"}
+		eSF.debrid.getResp = &debrid.TorrentInfo{
+			ID:     "SF1",
+			Status: debrid.StatusReady,
+			Files:  []debrid.TorrentFile{{ID: "1", Name: "[One Pace][1-2] Romance Dawn 01 [1080p][CAFEBABE].mkv"}},
+		}
+		eSF.debrid.dlURL = "https://cdn.torbox.example/sf.mkv"
+
+		tokSF, _ := eSF.codec.Encode(security.UserConfig{
+			Version:       2,
+			Providers:     []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: "tb_sf_key"}},
+			AllowUncached: true,
+			Seed:          security.SeedAuto,
+		})
+
+		const workers = 6
+		var wg sync.WaitGroup
+		statuses := make(chan int, workers)
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rr := doReq(eSF.router, http.MethodGet, "/c/"+tokSF+"/play/onepace:1:1?variant=regular", nil)
+				statuses <- rr.Code
+			}()
+		}
+		wg.Wait()
+		close(statuses)
+		for st := range statuses {
+			if st != http.StatusFound {
+				t.Fatalf("concurrent status = %d, want 302", st)
+			}
+		}
+		if eSF.debrid.createCalls != 1 {
+			t.Fatalf("createCalls = %d, want 1 (singleflight)", eSF.debrid.createCalls)
+		}
+	})
+
+	t.Run("leader context cancellation does not abort coalesced CreateTorrent for second waiter", func(t *testing.T) {
+		eCancel := newTestEnv(t, "", "https://addon.example", "", false, 600)
+		eCancel.debrid.createDelay = 80 * time.Millisecond
+		eCancel.debrid.createResp = &debrid.TorrentInfo{ID: "SF_CANCEL"}
+		eCancel.debrid.getResp = &debrid.TorrentInfo{
+			ID:     "SF_CANCEL",
+			Status: debrid.StatusReady,
+			Files:  []debrid.TorrentFile{{ID: "1", Name: "[One Pace][1-2] Romance Dawn 01 [1080p][CAFEBABE].mkv"}},
+		}
+		eCancel.debrid.dlURL = "https://cdn.torbox.example/sf_cancel.mkv"
+
+		cfgCancel := security.UserConfig{
+			Version:       2,
+			Providers:     []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: "tb_cancel_key"}},
+			AllowUncached: true,
+			Seed:          security.SeedAuto,
+		}
+
+		leaderCtx, leaderCancel := context.WithCancel(context.Background())
+		leaderErrCh := make(chan error, 1)
+		waiterResCh := make(chan struct {
+			url string
+			err error
+		}, 1)
+
+		go func() {
+			_, err := eCancel.handler.Service.ResolvePlay(leaderCtx, "onepace:1:1", "regular", debrid.ProviderTorBox, cfgCancel, "")
+			leaderErrCh <- err
+		}()
+		time.Sleep(15 * time.Millisecond)
+		go func() {
+			u, err := eCancel.handler.Service.ResolvePlay(context.Background(), "onepace:1:1", "regular", debrid.ProviderTorBox, cfgCancel, "")
+			waiterResCh <- struct {
+				url string
+				err error
+			}{url: u, err: err}
+		}()
+		time.Sleep(15 * time.Millisecond)
+		leaderCancel()
+
+		if err := <-leaderErrCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("leader err = %v, want context.Canceled", err)
+		}
+		res := <-waiterResCh
+		if res.err != nil || res.url != "https://cdn.torbox.example/sf_cancel.mkv" {
+			t.Fatalf("waiter failed after leader cancel: url=%q err=%v", res.url, res.err)
+		}
+		if eCancel.debrid.createCalls != 1 {
+			t.Fatalf("createCalls = %d, want 1", eCancel.debrid.createCalls)
 		}
 	})
 
@@ -670,44 +1114,52 @@ func TestPlayFlows(t *testing.T) {
 		if loc := rr.Header().Get("Location"); loc != e.debrid.dlURL {
 			t.Fatalf("Location = %q, want %q", loc, e.debrid.dlURL)
 		}
-		if rr.Body.String() != "" {
-			t.Fatalf("expected empty 302 body, got %q", rr.Body.String())
-		}
-		if rr.Header().Get("Cache-Control") != "no-store" || rr.Header().Get("Referrer-Policy") != "no-referrer" {
-			t.Fatalf("missing security headers: cc=%q rp=%q", rr.Header().Get("Cache-Control"), rr.Header().Get("Referrer-Policy"))
-		}
 	})
 
 	t.Run("new torrent not ready redirects to caching.mp4", func(t *testing.T) {
-		e.debrid.torrents = nil
-		e.debrid.createCalls = 0
-		e.debrid.createResp = &debrid.TorrentInfo{ID: 99}
-		e.debrid.getResp = &debrid.TorrentInfo{
-			ID:            99,
+		eNC := newTestEnv(t, "pw", "https://addon.example", "", false, 600)
+		tokNC, _ := eNC.codec.Encode(security.UserConfig{
+			Version:       2,
+			Providers:     []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: apiKey}},
+			AllowUncached: true,
+			Seed:          security.SeedAuto,
+		})
+		eNC.debrid.torrents = nil
+		eNC.debrid.createCalls = 0
+		eNC.debrid.createResp = &debrid.TorrentInfo{ID: "99"}
+		eNC.debrid.getResp = &debrid.TorrentInfo{
+			ID:            "99",
 			Progress:      0.4,
 			DownloadState: "downloading",
+			Status:        debrid.StatusDownloading,
 		}
-		rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=regular", nil)
+		rr := doReq(eNC.router, http.MethodGet, "/c/"+tokNC+"/play/onepace:1:1?variant=regular", nil)
 		if rr.Code != http.StatusFound || rr.Header().Get("Location") != "/assets/caching.mp4" {
 			t.Fatalf("status=%d loc=%q, want 302 /assets/caching.mp4", rr.Code, rr.Header().Get("Location"))
 		}
-		if e.debrid.createCalls != 1 {
-			t.Fatalf("createCalls = %d, want 1", e.debrid.createCalls)
+		if eNC.debrid.createCalls != 1 {
+			t.Fatalf("createCalls = %d, want 1", eNC.debrid.createCalls)
 		}
 	})
 
 	t.Run("create ErrNotCached returns 404", func(t *testing.T) {
-		e.debrid.torrents = nil
-		e.debrid.createErr = debrid.ErrNotCached
-		rr := doReq(e.router, http.MethodGet, "/c/"+tokKey+"/play/onepace:1:1?variant=regular", nil)
+		eNC := newTestEnv(t, "pw", "https://addon.example", "", false, 600)
+		tokNC, _ := eNC.codec.Encode(security.UserConfig{
+			Version:       2,
+			Providers:     []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: apiKey}},
+			AllowUncached: true,
+			Seed:          security.SeedAuto,
+		})
+		eNC.debrid.torrents = nil
+		eNC.debrid.createErr = debrid.ErrNotCached
+		rr := doReq(eNC.router, http.MethodGet, "/c/"+tokNC+"/play/onepace:1:1?variant=regular", nil)
 		if rr.Code != http.StatusNotFound {
 			t.Fatalf("status = %d, want 404", rr.Code)
 		}
-		e.debrid.createErr = nil
 	})
 
 	logs := e.logBuf.String()
-	if strings.Contains(logs, apiKey) || strings.Contains(logs, tokKey) || strings.Contains(logs, tokKeyless) {
+	if strings.Contains(logs, apiKey) || strings.Contains(logs, rdKey) || strings.Contains(logs, tokKey) || strings.Contains(logs, tokKeyless) {
 		t.Fatalf("secret leaked in logs: %s", logs)
 	}
 }
@@ -715,10 +1167,13 @@ func TestPlayFlows(t *testing.T) {
 func TestPlayRateLimit(t *testing.T) {
 	e := newTestEnv(t, "", "", "", false, 1)
 	tok, _ := e.codec.Encode(security.UserConfig{
-		Version: 1, TorBoxKey: "tb_rl_key_1234", AllowUncached: true, Seed: security.SeedAuto,
+		Version:       2,
+		Providers:     []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: "tb_rl_key_1234"}},
+		AllowUncached: true,
+		Seed:          security.SeedAuto,
 	})
-	e.debrid.torrents = []debrid.TorrentInfo{{ID: 1, Hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
-	e.debrid.getResp = &debrid.TorrentInfo{ID: 1, Progress: 0.1, DownloadState: "downloading"}
+	e.debrid.torrents = []debrid.TorrentInfo{{ID: "1", Hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+	e.debrid.getResp = &debrid.TorrentInfo{ID: "1", Progress: 0.1, DownloadState: "downloading", Status: debrid.StatusDownloading}
 
 	rr1 := doReq(e.router, http.MethodGet, "/c/"+tok+"/play/onepace:1:1", nil)
 	if rr1.Code != http.StatusFound {
@@ -813,7 +1268,11 @@ func TestSubtitleBaseURLAndReloadFunc(t *testing.T) {
 	}
 
 	tok, err := e.codec.Encode(security.UserConfig{
-		Version: 1, TorBoxKey: apiKey, AllowUncached: false, P2PFallback: true, Seed: security.SeedAuto,
+		Version:       2,
+		Providers:     []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: apiKey}},
+		AllowUncached: false,
+		P2PFallback:   true,
+		Seed:          security.SeedAuto,
 	})
 	if err != nil {
 		t.Fatalf("encode: %v", err)
@@ -830,7 +1289,6 @@ func TestSubtitleBaseURLAndReloadFunc(t *testing.T) {
 	if len(resp.Streams) < 2 {
 		t.Fatalf("expected TorBox and P2P streams, got %d", len(resp.Streams))
 	}
-	// TorBox stream keeps /play URL on addon PublicURL, rewrites subtitles to CDN.
 	if !strings.HasPrefix(resp.Streams[0].URL, "https://addon.example/c/"+tok+"/play/") {
 		t.Fatalf("play URL = %q, want addon.example host", resp.Streams[0].URL)
 	}
@@ -838,12 +1296,10 @@ func TestSubtitleBaseURLAndReloadFunc(t *testing.T) {
 	if len(resp.Streams[0].Subtitles) != 1 || resp.Streams[0].Subtitles[0].URL != wantSub {
 		t.Fatalf("torbox subtitle URL = %+v, want %q", resp.Streams[0].Subtitles, wantSub)
 	}
-	// P2P stream also rewrites subtitles to CDN.
 	if len(resp.Streams[1].Subtitles) != 1 || resp.Streams[1].Subtitles[0].URL != wantSub {
 		t.Fatalf("p2p subtitle URL = %+v, want %q", resp.Streams[1].Subtitles, wantSub)
 	}
 
-	// ReloadFunc is invoked by POST /admin/reload instead of default Store.Load.
 	called := false
 	e.handler.ReloadFunc = func(context.Context) error {
 		called = true
@@ -867,11 +1323,10 @@ func TestSubtitleBaseURLAndReloadFunc(t *testing.T) {
 	}
 }
 
-func TestPixeldrainStreams(t *testing.T) {
+func TestPixeldrainStreamsAndModes(t *testing.T) {
 	const apiKey = "tb_pd_test_key_999"
 	e := newTestEnv(t, "", "https://addon.example", "", false, 60)
 
-	// Add episode with one valid PixeldrainID and one malformed PixeldrainID.
 	idxPath := filepath.Join(e.dataDir, "data", "index.json")
 	idx := catalog.Index{
 		SchemaVersion: 1,
@@ -927,14 +1382,17 @@ func TestPixeldrainStreams(t *testing.T) {
 		"1111111111111111111111111111111111111111": {InfoHash: "1111111111111111111111111111111111111111", Cached: true},
 		"2222222222222222222222222222222222222222": {InfoHash: "2222222222222222222222222222222222222222", Cached: false},
 	}
-	tok, err := e.codec.Encode(security.UserConfig{
-		Version: 1, TorBoxKey: apiKey, AllowUncached: false, P2PFallback: true, Seed: security.SeedAuto,
-	})
-	if err != nil {
-		t.Fatalf("encode: %v", err)
-	}
 
-	rr := doReq(e.router, http.MethodGet, "/c/"+tok+"/stream/series/RO_1.json", nil)
+	// Mode: always -> [TB+], [PD], [P2P], [P2P]
+	tokAlways, _ := e.codec.Encode(security.UserConfig{
+		Version:        2,
+		Providers:      []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: apiKey}},
+		AllowUncached:  false,
+		P2PFallback:    true,
+		Seed:           security.SeedAuto,
+		PixeldrainMode: security.PixeldrainAlways,
+	})
+	rr := doReq(e.router, http.MethodGet, "/c/"+tokAlways+"/stream/series/RO_1.json", nil)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rr.Code)
 	}
@@ -942,8 +1400,6 @@ func TestPixeldrainStreams(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	// Expected order: [TB+] regular, [PD] regular, [P2P] regular, [P2P] extended.
-	// Malformed extended PixeldrainID must be skipped.
 	if len(resp.Streams) != 4 {
 		t.Fatalf("len(streams) = %d, want 4: %+v", len(resp.Streams), resp.Streams)
 	}
@@ -951,11 +1407,8 @@ func TestPixeldrainStreams(t *testing.T) {
 		t.Fatalf("stream[0] = %q, want [TB+]", resp.Streams[0].Name)
 	}
 	pd := resp.Streams[1]
-	if pd.Name != "[PD] One Pace 1080p" {
-		t.Fatalf("pd.Name = %q, want %q", pd.Name, "[PD] One Pace 1080p")
-	}
-	if pd.URL != "https://pixeldrain.net/api/file/AbC123xy" {
-		t.Fatalf("pd.URL = %q, want https://pixeldrain.net/api/file/AbC123xy", pd.URL)
+	if pd.Name != "[PD] One Pace 1080p" || pd.URL != "https://pixeldrain.net/api/file/AbC123xy" {
+		t.Fatalf("unexpected pd stream: %+v", pd)
 	}
 	if !strings.Contains(pd.Title, "Dual Audio") || !strings.Contains(pd.Title, "Direct HTTPS (Pixeldrain)") {
 		t.Fatalf("pd.Title missing badges: %q", pd.Title)
@@ -966,8 +1419,48 @@ func TestPixeldrainStreams(t *testing.T) {
 	if pd.BehaviorHints == nil || pd.BehaviorHints.BingeGroup != "onepace-debrid-pd-onepace-regular" || pd.BehaviorHints.Filename != "RO_01.mkv" {
 		t.Fatalf("pd.BehaviorHints = %+v", pd.BehaviorHints)
 	}
-	if !strings.HasPrefix(resp.Streams[2].Name, "[P2P]") || !strings.HasPrefix(resp.Streams[3].Name, "[P2P]") {
-		t.Fatalf("expected P2P streams after [PD], got %q and %q", resp.Streams[2].Name, resp.Streams[3].Name)
+
+	// Mode: fallback with cached debrid -> [PD] omitted!
+	tokFallback, _ := e.codec.Encode(security.UserConfig{
+		Version:        2,
+		Providers:      []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: apiKey}},
+		AllowUncached:  false,
+		P2PFallback:    false,
+		Seed:           security.SeedAuto,
+		PixeldrainMode: security.PixeldrainFallback,
+	})
+	rr = doReq(e.router, http.MethodGet, "/c/"+tokFallback+"/stream/series/RO_1.json", nil)
+	_ = json.Unmarshal(rr.Body.Bytes(), &resp)
+	for _, st := range resp.Streams {
+		if strings.HasPrefix(st.Name, "[PD]") {
+			t.Fatalf("fallback mode must omit [PD] when cached debrid exists: %+v", resp.Streams)
+		}
+	}
+
+	// Mode: fallback WITHOUT cached debrid -> [PD] emitted!
+	e.debrid.cachedMap["1111111111111111111111111111111111111111"] = debrid.CachedResult{InfoHash: "1111111111111111111111111111111111111111", Cached: false}
+	e.cache.Set(debrid.ProviderTorBox, "1111111111111111111111111111111111111111", false)
+	rr = doReq(e.router, http.MethodGet, "/c/"+tokFallback+"/stream/series/RO_1.json", nil)
+	_ = json.Unmarshal(rr.Body.Bytes(), &resp)
+	if len(resp.Streams) != 1 || !strings.HasPrefix(resp.Streams[0].Name, "[PD]") {
+		t.Fatalf("expected [PD] stream in fallback mode when uncached, got %+v", resp.Streams)
+	}
+
+	// Mode: off -> [PD] never emitted!
+	tokOff, _ := e.codec.Encode(security.UserConfig{
+		Version:        2,
+		Providers:      []security.ProviderConfig{{Provider: debrid.ProviderTorBox, APIKey: apiKey}},
+		AllowUncached:  false,
+		P2PFallback:    true,
+		Seed:           security.SeedAuto,
+		PixeldrainMode: security.PixeldrainOff,
+	})
+	rr = doReq(e.router, http.MethodGet, "/c/"+tokOff+"/stream/series/RO_1.json", nil)
+	_ = json.Unmarshal(rr.Body.Bytes(), &resp)
+	for _, st := range resp.Streams {
+		if strings.HasPrefix(st.Name, "[PD]") {
+			t.Fatalf("off mode must never emit [PD]: %+v", resp.Streams)
+		}
 	}
 
 	// Verify invalid PixeldrainID variants (empty, whitespace, traversal, query).

@@ -13,6 +13,7 @@ import (
 	"github.com/a-h/templ"
 	"github.com/go-chi/chi/v5"
 	"github.com/vasujain275/onepace-debrid/internal/configure/templates"
+	"github.com/vasujain275/onepace-debrid/internal/debrid"
 	"github.com/vasujain275/onepace-debrid/internal/middleware"
 	"github.com/vasujain275/onepace-debrid/internal/security"
 )
@@ -137,6 +138,13 @@ func (h *Handler) handleConfigurePage(w http.ResponseWriter, r *http.Request) {
 	data.AllowUncached = def.AllowUncached
 	data.P2PFallback = def.P2PFallback
 	data.Seed = def.Seed
+	data.PixeldrainMode = def.EffectivePixeldrainMode()
+	data.AvailableProviders = debrid.SupportedProviders()
+	if tbMeta, ok := debrid.ProviderMetaFor(debrid.ProviderTorBox); ok {
+		data.Providers = []templates.ProviderCardData{
+			providerCardFromMeta(tbMeta, false, ""),
+		}
+	}
 	renderComponent(w, r, http.StatusOK, templates.ConfigurePage(data))
 }
 
@@ -146,6 +154,8 @@ func (h *Handler) handleEditConfigurePage(w http.ResponseWriter, r *http.Request
 	data.AllowUncached = def.AllowUncached
 	data.P2PFallback = def.P2PFallback
 	data.Seed = def.Seed
+	data.PixeldrainMode = def.EffectivePixeldrainMode()
+	data.AvailableProviders = debrid.SupportedProviders()
 
 	if h.Service == nil || h.Service.Codec == nil {
 		data.ErrorMessage = "Configuration service is unavailable."
@@ -168,6 +178,23 @@ func (h *Handler) handleEditConfigurePage(w http.ResponseWriter, r *http.Request
 	data.AllowUncached = editable.AllowUncached
 	data.P2PFallback = editable.P2PFallback
 	data.Seed = editable.Seed
+	data.PixeldrainMode = editable.PixeldrainMode
+
+	cards := make([]templates.ProviderCardData, 0, len(editable.MaskedProviders))
+	for _, mp := range editable.MaskedProviders {
+		if meta, ok := debrid.ProviderMetaFor(mp.Provider); ok {
+			cards = append(cards, providerCardFromMeta(meta, true, mp.MaskedKey))
+		} else {
+			cards = append(cards, templates.ProviderCardData{
+				ID:          mp.Provider,
+				DisplayName: mp.DisplayName,
+				HasSavedKey: true,
+				MaskedKey:   mp.MaskedKey,
+			})
+		}
+	}
+	data.Providers = cards
+
 	renderComponent(w, r, http.StatusOK, templates.ConfigurePage(data))
 }
 
@@ -196,7 +223,23 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	badge := h.Service.Verify(r.Context(), r.FormValue("torbox_key"))
+	providerID := strings.ToLower(strings.TrimSpace(r.FormValue("provider")))
+	apiKey := r.FormValue("api_key")
+	if providerID != "" && strings.TrimSpace(apiKey) == "" {
+		apiKey = r.FormValue("key_" + providerID)
+	}
+	if providerID == "" {
+		providerID = debrid.ProviderTorBox
+		if strings.TrimSpace(apiKey) == "" {
+			if k := r.FormValue("key_torbox"); strings.TrimSpace(k) != "" {
+				apiKey = k
+			} else {
+				apiKey = r.FormValue("torbox_key")
+			}
+		}
+	}
+
+	badge := h.Service.Verify(r.Context(), providerID, apiKey)
 	renderComponent(w, r, http.StatusOK, templates.VerifyBadge(badge))
 }
 
@@ -223,13 +266,38 @@ func (h *Handler) handleGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var providers []ProviderInput
+	if order := r.Form["provider_order"]; len(order) > 0 {
+		for _, rawID := range order {
+			pid := strings.ToLower(strings.TrimSpace(rawID))
+			if pid == "" {
+				continue
+			}
+			key := r.FormValue("key_" + pid)
+			if strings.TrimSpace(key) == "" && pid == debrid.ProviderTorBox {
+				key = r.FormValue("torbox_key")
+			}
+			keep := parseBool(r.FormValue("keep_existing_" + pid))
+			if !keep && pid == debrid.ProviderTorBox {
+				keep = parseBool(r.FormValue("keep_existing_key"))
+			}
+			providers = append(providers, ProviderInput{
+				Provider:     pid,
+				APIKey:       key,
+				KeepExisting: keep,
+			})
+		}
+	}
+
 	req := GenerateRequest{
+		Providers:       providers,
 		TorBoxKey:       r.FormValue("torbox_key"),
 		KeepExistingKey: parseBool(r.FormValue("keep_existing_key")),
 		ExistingToken:   r.FormValue("existing_token"),
 		AllowUncached:   parseBool(r.FormValue("allow_uncached")),
 		P2PFallback:     parseBool(r.FormValue("p2p_fallback")),
 		Seed:            parseSeed(r.FormValue("seed")),
+		PixeldrainMode:  parsePixeldrainMode(r.FormValue("pixeldrain_mode")),
 		AddonPassword:   r.FormValue("addon_password"),
 	}
 
@@ -256,6 +324,18 @@ func (h *Handler) basePageData(r *http.Request) templates.ConfigurePageData {
 		}
 	}
 	return data
+}
+
+func providerCardFromMeta(meta debrid.ProviderMeta, hasSaved bool, masked string) templates.ProviderCardData {
+	return templates.ProviderCardData{
+		ID:           meta.ID,
+		Code:         meta.Code,
+		DisplayName:  meta.DisplayName,
+		SupportsSeed: meta.SupportsSeed,
+		APIKeyURL:    meta.APIKeyURL,
+		HasSavedKey:  hasSaved,
+		MaskedKey:    masked,
+	}
 }
 
 func renderComponent(w http.ResponseWriter, r *http.Request, status int, c templ.Component) {
@@ -288,6 +368,17 @@ func parseSeed(v string) security.SeedMode {
 		return security.SeedNo
 	default:
 		return security.SeedAuto
+	}
+}
+
+func parsePixeldrainMode(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case security.PixeldrainFallback:
+		return security.PixeldrainFallback
+	case security.PixeldrainOff:
+		return security.PixeldrainOff
+	default:
+		return security.PixeldrainAlways
 	}
 }
 

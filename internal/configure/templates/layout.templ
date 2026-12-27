@@ -96,7 +96,7 @@ templ Layout(title string, version string, encrypted bool) {
 						<div class="brand-text">
 							<p class="brand-eyebrow">Grand Line Streaming</p>
 							<h1 class="brand-title">One Pace Debrid</h1>
-							<p class="brand-subtitle">Configure your stateless Stremio &amp; Nuvio addon for TorBox-powered One Pace arcs.</p>
+							<p class="brand-subtitle">Configure your stateless Stremio &amp; Nuvio addon for multi-debrid One Pace arcs.</p>
 						</div>
 					</div>
 					<div class="crew-strip" role="group" aria-label="Straw Hat crew emblems">
@@ -202,12 +202,103 @@ templ Layout(title string, version string, encrypted bool) {
 						</svg>
 					</div>
 					<p>Unofficial community addon honoring the One Pace fan-edit project. Not affiliated with Toei Animation, Shueisha, or Eiichiro Oda.</p>
-					<p>Stateless by design — your TorBox API key stays sealed inside your personal install URL.</p>
+					<p>Stateless by design — your debrid API keys stay sealed inside your personal install URL.</p>
 				</footer>
 			</div>
 			<script>
 				(function () {
+					function syncProviderStack() {
+						var stack = document.getElementById("provider-stack");
+						if (!stack) return;
+						var cards = stack.querySelectorAll("[data-provider-card]");
+						var active = new Set();
+						cards.forEach(function (card, idx) {
+							active.add(card.getAttribute("data-provider-card"));
+							var badge = card.querySelector("[data-priority-badge]");
+							if (badge) badge.textContent = "#" + (idx + 1);
+							var upBtn = card.querySelector("[data-move-up]");
+							if (upBtn) upBtn.disabled = idx === 0;
+							var downBtn = card.querySelector("[data-move-down]");
+							if (downBtn) downBtn.disabled = idx === cards.length - 1;
+						});
+
+						var select = document.getElementById("add-provider-select");
+						var addBtn = document.getElementById("add-provider-btn");
+						if (select && addBtn) {
+							var firstAvailable = "";
+							Array.from(select.options).forEach(function (opt) {
+								var used = active.has(opt.value);
+								opt.disabled = used;
+								if (!used && !firstAvailable) firstAvailable = opt.value;
+							});
+							if (firstAvailable) {
+								if (!select.value || active.has(select.value)) {
+									select.value = firstAvailable;
+								}
+								addBtn.disabled = false;
+							} else {
+								addBtn.disabled = true;
+							}
+						}
+					}
+
+					document.addEventListener("DOMContentLoaded", syncProviderStack);
+					syncProviderStack();
+
 					document.addEventListener("click", function (ev) {
+						var addBtn = ev.target.closest("#add-provider-btn");
+						if (addBtn) {
+							var select = document.getElementById("add-provider-select");
+							var stack = document.getElementById("provider-stack");
+							if (!select || !stack || !select.value) return;
+							if (stack.querySelectorAll("[data-provider-card]").length >= 5) return;
+							if (stack.querySelector('[data-provider-card="' + select.value + '"]')) return;
+							var tpl = document.getElementById("provider-tpl-" + select.value);
+							if (!tpl) return;
+							var frag = tpl.content.cloneNode(true);
+							var newCard = frag.querySelector("[data-provider-card]");
+							stack.appendChild(frag);
+							if (window.htmx && newCard) {
+								window.htmx.process(newCard);
+							}
+							syncProviderStack();
+							if (newCard) {
+								var inp = newCard.querySelector('input[type="password"]');
+								if (inp) inp.focus();
+							}
+							return;
+						}
+
+						var upBtn = ev.target.closest("[data-move-up]");
+						if (upBtn) {
+							var card = upBtn.closest("[data-provider-card]");
+							if (card && card.previousElementSibling) {
+								card.parentNode.insertBefore(card, card.previousElementSibling);
+								syncProviderStack();
+							}
+							return;
+						}
+
+						var downBtn = ev.target.closest("[data-move-down]");
+						if (downBtn) {
+							var card = downBtn.closest("[data-provider-card]");
+							if (card && card.nextElementSibling) {
+								card.parentNode.insertBefore(card.nextElementSibling, card);
+								syncProviderStack();
+							}
+							return;
+						}
+
+						var removeBtn = ev.target.closest("[data-remove-provider]");
+						if (removeBtn) {
+							var card = removeBtn.closest("[data-provider-card]");
+							if (card) {
+								card.remove();
+								syncProviderStack();
+							}
+							return;
+						}
+
 						var toggleBtn = ev.target.closest("[data-toggle-password]");
 						if (toggleBtn) {
 							var inputId = toggleBtn.getAttribute("data-toggle-password");
